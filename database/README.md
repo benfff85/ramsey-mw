@@ -44,7 +44,7 @@ Applied so far (keep this list in sync with `init-script.ddl`):
 
 | Date | Change | Why |
 |---|---|---|
-| 2026-07-28 | `stage`: `KEY idx_stage_status (status)` | The QM's cross-campaign ACTIVE-stage query passes `campaignId = null`, which cannot use `idx_stage_campaign_status`. Was a 45 ms full scan of 215k rows on every progression tick and twice per stage advance. See `../docs/investigations/post-hoist-bottleneck-review.md`. |
+| 2026-07-28 | `stage`: `KEY idx_stage_status (status)` | The QM's cross-campaign ACTIVE-stage query passes `campaignId = null`, which cannot use `idx_stage_campaign_status`. Was a 45 ms full scan of 215k rows on every progression tick and twice per stage advance. See `https://github.com/benfff85/ramsey-docs/blob/main/fleet-era/investigations/post-hoist-bottleneck-review.md`. |
 | 2026-10-07 | `graph`: `parent_graph_id`, `flipped_edges`, `graph_hash`, `lineage_depth` (ALGORITHM=INSTANT, 0.07 s live) | Delta lineage: ordinary graphs store parent + flips + hash instead of 40 KB of edge data. See `../../docs/superpowers/plans/2026-10-07-graph-delta-lineage.md`. |
 
 ## Pruning `graph.edge_data`
@@ -100,7 +100,7 @@ querying `information_schema.tables` (otherwise cached values can still describe
 On **2026-09-09**, after cache cleanup and a verified logical backup, a one-off compaction reduced
 `graph.ibd` from **25.477 GiB to 1.098 GiB**. All 3,665,898 graph rows and 20,142 retained edge strings
 survived, and the full-table checksum was unchanged. The daily prune remains unchanged; compaction
-is **not** scheduled daily. See [the cleanup record](../docs/investigations/disk-cleanup-2026-09-09.md)
+is **not** scheduled daily. See [the cleanup record](https://github.com/benfff85/ramsey-docs/blob/main/fleet-era/investigations/disk-cleanup-2026-09-09.md)
 for the backup, checks, and disk-space measurements. The file can grow again as workers generate
 new graphs between daily prunes; compaction is not a permanent cap on its size.
 

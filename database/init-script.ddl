@@ -4,7 +4,7 @@
 -- status. Migration for an EXISTING database (run once, after deploying the code
 -- that no longer maps the column):
 --     ALTER TABLE `ramsey-dev`.`campaign` DROP COLUMN `status`;
--- See docs/investigations/fleet-abstraction-plan.md.
+-- See https://github.com/benfff85/ramsey-docs/blob/main/fleet-era/investigations/fleet-abstraction-plan.md.
 
 CREATE DATABASE `ramsey-dev` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */;
 
