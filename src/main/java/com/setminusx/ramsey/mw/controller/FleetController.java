@@ -17,7 +17,7 @@ import static org.springframework.http.HttpStatus.NOT_FOUND;
 /**
  * Fleet targeting API. A fleet (platform: m4-max/m1/vast-ai) maps to a campaign
  * and has a RUNNING/PAUSED status; repointing/pausing is a DB update here, no
- * worker redeploy. See docs/investigations/fleet-abstraction-plan.md.
+ * worker redeploy. See https://github.com/benfff85/ramsey-docs/blob/main/fleet-era/investigations/fleet-abstraction-plan.md.
  * Internal API — no auth (mw is on the internal network).
  */
 @Slf4j

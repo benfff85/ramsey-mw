@@ -121,7 +121,7 @@ services:
       # 66% of exhausted stages ended within 100ms of a whole second (flat = 20%). Fixed properly on
       # 2026-08-24 by the stage_exhausted_events channel, which gets the latency back without the
       # polling cost -- so this stays at 1000 and is now only a fallback. See
-      # docs/investigations/post-hoist-bottleneck-review.md Part 4.
+      # ramsey-docs fleet-era/investigations/post-hoist-bottleneck-review.md Part 4.
       STAGE_PROGRESSION_FREQUENCY_MS: 1000
       IMMEDIATELY_PROGRESS_STAGE_ON_IMPROVEMENT: "true"
       # Phase 2 perturbation (ILS kick): when the current basin has gone this many
@@ -142,13 +142,13 @@ services:
       # while STILL setting tiny new floors, which resets this clock -- one burned 18,412 stages
       # (~15h) at 30.6x the incumbent before firing. Raising the window lengthens that tail. The
       # real fix is an incumbent-RELATIVE guard (kick if the basin cannot get within Nx of the
-      # incumbent), not a bigger absolute count; see docs/investigations/post-hoist-bottleneck-review.md.
+      # incumbent), not a bigger absolute count; see ramsey-docs fleet-era/investigations/post-hoist-bottleneck-review.md.
       #
       # 1000 -> 50000 (2026-08-08, Ben's call). ILS is deliberately parked: at 50k stages the
       # staleness clock will effectively never fire, so the fleet grinds plain descent with no kicks.
       # Rationale: the kick MAGNITUDE axis was exhausted on campaign 10 (31 kicks / 379k stages, zero
       # improvement on 25,604) and the whole Paley+1 line is now closed
-      # (docs/investigations/frozen-paley-core-investigation.md), so the fleet is holding on
+      # (ramsey-docs fleet-era/investigations/frozen-paley-core-investigation.md), so the fleet is holding on
       # campaign 3 as a benchmark while a new direction is chosen. Restore to 1000 before any
       # campaign where ILS is meant to do real work.
       PERTURBATION_BASIN_STALE_STAGES: 50000
@@ -174,7 +174,7 @@ services:
       # at 64-68x the incumbent at stage 500 and 51-61x at stage 1000 (the drop to 1.0x comes late),
       # versus 68.3-80.1x for stranded. That leaves a ~12% margin at stage 1000 on n=15/6 -- too thin
       # to trust, and it would only catch the 1-in-16 x32 case now that x64 is gone. Deliberately NOT
-      # built; see docs/investigations/post-hoist-bottleneck-review.md.
+      # built; see ramsey-docs fleet-era/investigations/post-hoist-bottleneck-review.md.
       PERTURBATION_ESCALATION_CAP: 32      # max multiplier (x32) -> 6 steps: 60,120,240,480,960,1920
       PERTURBATION_CHECK_FREQUENCY_MS: 60000
       LOGGING_LEVEL_ROOT: INFO

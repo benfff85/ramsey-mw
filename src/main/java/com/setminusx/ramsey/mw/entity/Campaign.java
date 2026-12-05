@@ -23,7 +23,7 @@ public class Campaign {
     // by CampaignService. The stored campaign.status column was removed with the
     // fleet abstraction — liveness now derives from stage state (targeting from the
     // fleet mapping). Kept as a read-only reporting flag so the API/UI contract is
-    // unchanged. See docs/investigations/fleet-abstraction-plan.md.
+    // unchanged. See https://github.com/benfff85/ramsey-docs/blob/main/fleet-era/investigations/fleet-abstraction-plan.md.
     @Transient
     private Campaign.Status status;
 

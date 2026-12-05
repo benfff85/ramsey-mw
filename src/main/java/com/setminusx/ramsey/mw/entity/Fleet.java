@@ -10,7 +10,7 @@ import java.time.LocalDateTime;
  * vast-ai). The fleet's mapping to a campaign — and its running/paused state — is
  * the single source of truth for what those workers process. Repointing or pausing
  * a fleet is a DB update (via {@code /api/ramsey/fleets/...}); no worker redeploy.
- * See docs/investigations/fleet-abstraction-plan.md.
+ * See https://github.com/benfff85/ramsey-docs/blob/main/fleet-era/investigations/fleet-abstraction-plan.md.
  */
 @Data
 @Entity
