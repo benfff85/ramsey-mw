@@ -1053,7 +1053,8 @@ def load_sat_factors(path: Optional[str]) -> tuple[dict, dict]:
     """Per-thread factors by CPU model and by class: the lower median of the measurements (a conservative pick).
 
     Columns are found by the header's names. A row with bad solves (a zero, a timeout or no result on a closed
-    reference cube) is skipped: it measured a broken build or box, not a CPU."""
+    reference cube) is skipped: it measured a broken build or box, not a CPU. So is a row in mode "slice": unpinned
+    lanes on part of a host can spread over idle cores, so they read faster per thread than a loaded whole host."""
     rows = []
     if path and os.path.exists(path):
         col = None
@@ -1064,6 +1065,8 @@ def load_sat_factors(path: Optional[str]) -> tuple[dict, dict]:
                 continue
             try:
                 if "bad" in col and len(f) > col["bad"] and f[col["bad"]] not in ("0", "-"):
+                    continue
+                if "mode" in col and len(f) > col["mode"] and f[col["mode"]] == "slice":
                     continue
                 rows.append((f[col["cpu_name"]], int(f[col["sockets"]]), float(f[col["per_thread"]])))
             except (KeyError, IndexError, ValueError):
