@@ -5,10 +5,9 @@ Ranks available instances by cost per CPU performance (Cinebench R23 Multi-threa
 Handles single and dual socket detection automatically.
 
 conda run -n vast-manager python vast-manager.py --rentable-only --cpu-arch amd64 --include-unverified --show-all --show-bids
+(Without --rentable-only it also ranks offers that cannot be rented right now.)
 
-vastai create instance 30731282 --template_hash 2accb9c2a31d23dfea57e6b4a658a873 --bid_price 0.03 --disk 8
-
-vastai destroy instance 30752186
+Renting, bidding, the safety net and benchmarking: .claude/skills/ramsey-vast-ai/SKILL.md (in the ramsey workspace).
 
 """
 
@@ -18,8 +17,13 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-# Cinebench R23 Multi-thread scores for common CPUs
+# Cinebench R23 Multi-thread scores for common CPUs (per socket)
 # Format: regex pattern -> (display_name, core_count, multi_thread_score)
+# Reviewed 2026-12-11 against the 2,615 rentable offers on Vast. Names are matched after stripping the (R)/(TM)
+# marks, and the most specific pattern wins (see lookup_cinebench_score), so '6226R' beats '6226'. Each chip has ONE
+# entry: duplicates used to disagree and only the first could match. Desktop/HEDT scores come from reviews; most
+# server scores are estimates (public R23 runs on EPYC/Xeon are rare and noisy), so rank with them, then check the
+# real throughput with .claude/skills/ramsey-vast-ai/vast-bench.sh before renting.
 CINEBENCH_R23_SCORES = {
     # AMD EPYC Server CPUs (per socket)
     r"EPYC\s*9654": ("AMD EPYC 9654", 96, 129000),
@@ -34,14 +38,14 @@ CINEBENCH_R23_SCORES = {
     r"EPYC\s*7642": ("AMD EPYC 7642", 48, 50000),
     r"EPYC\s*7601": ("AMD EPYC 7601", 32, 22000),
     r"EPYC\s*7551": ("AMD EPYC 7551", 32, 18000),
-    r"EPYC\s*7542": ("AMD EPYC 7542", 32, 32000),
+    r"EPYC\s*7542": ("AMD EPYC 7542", 32, 35000),
     r"EPYC\s*7532": ("AMD EPYC 7532", 32, 35000),
-    r"EPYC\s*7502": ("AMD EPYC 7502", 32, 28000),
-    r"EPYC\s*7452": ("AMD EPYC 7452", 32, 24000),
-    r"EPYC\s*7402": ("AMD EPYC 7402", 24, 18000),
-    r"EPYC\s*7352": ("AMD EPYC 7352", 24, 15000),
+    r"EPYC\s*7502": ("AMD EPYC 7502", 32, 33000),
+    r"EPYC\s*7452": ("AMD EPYC 7452", 32, 31000),
+    r"EPYC\s*7402": ("AMD EPYC 7402", 24, 25500),
+    r"EPYC\s*7352": ("AMD EPYC 7352", 24, 24000),
     r"EPYC\s*7313": ("AMD EPYC 7313", 16, 18500),
-    r"EPYC\s*7282": ("AMD EPYC 7282", 16, 13000),
+    r"EPYC\s*7282": ("AMD EPYC 7282", 16, 16500),
     r"EPYC\s*7252": ("AMD EPYC 7252", 8, 9500),
     r"EPYC\s*7262": ("AMD EPYC 7262", 8, 10000),
     r"EPYC\s*7543": ("AMD EPYC 7543", 32, 42000),
@@ -128,7 +132,7 @@ CINEBENCH_R23_SCORES = {
     r"Ryzen\s*9\s*7945HX": ("AMD Ryzen 9 7945HX", 16, 35000),
     r"EPYC\s*9R14": ("AMD EPYC 9R14", 96, 115000),
     r"Ryzen\s*3\s*4100": ("AMD Ryzen 3 4100", 4, 5500),
-    r"Threadripper\s*7970X": ("AMD Threadripper 7970X", 32, 60000),
+    r"Threadripper\s*7970X": ("AMD Threadripper 7970X", 32, 65500),
     
     # Intel Core Ultra (Arrow Lake)
     r"Ultra\s*5\s*245K": ("Intel Core Ultra 5 245K", 14, 22000),
@@ -178,14 +182,14 @@ CINEBENCH_R23_SCORES = {
     r"Threadripper\s*3990X": ("AMD Threadripper 3990X", 64, 75000),
     r"Threadripper\s*3970X": ("AMD Threadripper 3970X", 32, 40000),
     r"Threadripper\s*3960X": ("AMD Threadripper 3960X", 24, 32000),
-    r"Threadripper\s*2990WX": ("AMD Threadripper 2990WX", 32, 28000),
-    r"Threadripper\s*2970WX": ("AMD Threadripper 2970WX", 24, 22000),
-    r"Threadripper\s*2950X": ("AMD Threadripper 2950X", 16, 17000),
-    r"Threadripper\s*1950X": ("AMD Threadripper 1950X", 16, 14000),
+    r"Threadripper\s*2990WX": ("AMD Threadripper 2990WX", 32, 28500),   # est. from R20 (two copies disagreed)
+    r"Threadripper\s*2970WX": ("AMD Threadripper 2970WX", 24, 24000),   # est. from R20 (two copies disagreed)
+    r"Threadripper\s*2950X": ("AMD Threadripper 2950X", 16, 18500),   # est. from R20 (two copies disagreed)
+    r"Threadripper\s*1950X": ("AMD Threadripper 1950X", 16, 16500),   # est. from R20 (two copies disagreed)
     
     # AMD Ryzen 9 (single socket consumer/prosumer)
-    r"Ryzen\s*9\s*9950X": ("AMD Ryzen 9 9950X", 16, 40000),
-    r"Ryzen\s*9\s*9900X": ("AMD Ryzen 9 9900X", 12, 28500),
+    r"Ryzen\s*9\s*9950X": ("AMD Ryzen 9 9950X", 16, 42000),
+    r"Ryzen\s*9\s*9900X": ("AMD Ryzen 9 9900X", 12, 33000),
     r"Ryzen\s*9\s*7950X3D": ("AMD Ryzen 9 7950X3D", 16, 38500),
     r"Ryzen\s*9\s*7950X": ("AMD Ryzen 9 7950X", 16, 39000),
     r"Ryzen\s*9\s*7900X3D": ("AMD Ryzen 9 7900X3D", 12, 27500),
@@ -242,75 +246,75 @@ CINEBENCH_R23_SCORES = {
     r"Xeon\s*[wW]-2225": ("Intel Xeon W-2225", 4, 6000),
     r"Xeon\s*[wW]-2195": ("Intel Xeon W-2195", 18, 20000),
     r"Xeon\s*[wW]-2175": ("Intel Xeon W-2175", 14, 16000),
-    r"Xeon\s*[wW]-2155": ("Intel Xeon W-2155", 10, 10000),
+    r"Xeon\s*[wW]-2155": ("Intel Xeon W-2155", 10, 10500),
     r"Xeon\s*[wW]-2145": ("Intel Xeon W-2145", 8, 9000),
     r"Xeon\s*[wW]-2135": ("Intel Xeon W-2135", 6, 7000),
     r"Xeon\s*[wW]-2125": ("Intel Xeon W-2125", 4, 5000),
     
     # Intel Xeon Scalable (Gold/Platinum) - commonly dual socket in servers
-    r"Xeon\s*Platinum\s*8480\+?": ("Intel Xeon Platinum 8480+", 56, 55000),
-    r"Xeon\s*Platinum\s*8470": ("Intel Xeon Platinum 8470", 52, 50000),
+    r"Xeon\s*Platinum\s*8480\+?": ("Intel Xeon Platinum 8480+", 56, 60000),
+    r"Xeon\s*Platinum\s*8470": ("Intel Xeon Platinum 8470", 52, 55000),
     r"Xeon\s*Platinum\s*8380": ("Intel Xeon Platinum 8380", 40, 42000),
     r"Xeon\s*Platinum\s*8370C": ("Intel Xeon Platinum 8370C", 32, 38000),
     r"Xeon\s*Platinum\s*8358": ("Intel Xeon Platinum 8358", 32, 35000),
-    r"Xeon\s*Platinum\s*8352[VY]?": ("Intel Xeon Platinum 8352", 32, 32000),
+    r"Xeon\s*Platinum\s*8352[YS]?(?!V)": ("Intel Xeon Platinum 8352", 32, 32000),
     r"Xeon\s*Platinum\s*8280": ("Intel Xeon Platinum 8280", 28, 30000),
     r"Xeon\s*Platinum\s*8275CL": ("Intel Xeon Platinum 8275CL", 24, 28000),
     r"Xeon\s*Platinum\s*8260": ("Intel Xeon Platinum 8260", 24, 25000),
     r"Xeon\s*Platinum\s*8180": ("Intel Xeon Platinum 8180", 28, 24000),
     r"Xeon\s*Platinum\s*8168": ("Intel Xeon Platinum 8168", 24, 22000),
-    r"Xeon\s*Platinum\s*8160": ("Intel Xeon Platinum 8160", 24, 20000),
+    r"Xeon\s*Platinum\s*8160": ("Intel Xeon Platinum 8160", 24, 19500),
     r"Xeon\s*Platinum\s*8124M": ("Intel Xeon Platinum 8124M", 18, 20000),
     
     r"Xeon\s*Gold\s*6442Y": ("Intel Xeon Gold 6442Y", 24, 33000),
-    r"Xeon\s*Gold\s*6430": ("Intel Xeon Gold 6430", 32, 30000),
-    r"Xeon\s*Gold\s*6348": ("Intel Xeon Gold 6348", 28, 25000),
-    r"Xeon\s*Gold\s*6338": ("Intel Xeon Gold 6338", 32, 24000),
-    r"Xeon\s*Gold\s*6330": ("Intel Xeon Gold 6330", 28, 22000),
+    r"Xeon\s*Gold\s*6430": ("Intel Xeon Gold 6430", 32, 31000),
+    r"Xeon\s*Gold\s*6348": ("Intel Xeon Gold 6348", 28, 32000),
+    r"Xeon\s*Gold\s*6338": ("Intel Xeon Gold 6338", 32, 28000),
+    r"Xeon\s*Gold\s*6330": ("Intel Xeon Gold 6330", 28, 24500),
     r"Xeon\s*Gold\s*6326": ("Intel Xeon Gold 6326", 16, 18000),
-    r"Xeon\s*Gold\s*6248R?": ("Intel Xeon Gold 6248", 24, 18500),
-    r"Xeon\s*Gold\s*6242": ("Intel Xeon Gold 6242", 16, 15000),
+    r"Xeon\s*Gold\s*6248(?!R)": ("Intel Xeon Gold 6248", 20, 18500),
+    r"Xeon\s*Gold\s*6242": ("Intel Xeon Gold 6242", 16, 16500),
     r"Xeon\s*Gold\s*6240": ("Intel Xeon Gold 6240", 18, 15000),
     r"Xeon\s*Gold\s*6238": ("Intel Xeon Gold 6238", 22, 18000),
     r"Xeon\s*Gold\s*6230": ("Intel Xeon Gold 6230", 20, 14500),
-    r"Xeon\s*Gold\s*6226R?": ("Intel Xeon Gold 6226", 12, 13000),
-    r"Xeon\s*Gold\s*6154": ("Intel Xeon Gold 6154", 18, 15000),
+    r"Xeon\s*Gold\s*6226(?!R)": ("Intel Xeon Gold 6226", 12, 12500),
+    r"Xeon\s*Gold\s*6154": ("Intel Xeon Gold 6154", 18, 19000),
     r"Xeon\s*Gold\s*6152": ("Intel Xeon Gold 6152", 22, 17000),
-    r"Xeon\s*Gold\s*6150": ("Intel Xeon Gold 6150", 18, 14500),
-    r"Xeon\s*Gold\s*6148": ("Intel Xeon Gold 6148", 20, 13500),
+    r"Xeon\s*Gold\s*6150": ("Intel Xeon Gold 6150", 18, 17500),
+    r"Xeon\s*Gold\s*6148": ("Intel Xeon Gold 6148", 20, 18000),
     r"Xeon\s*Gold\s*6142": ("Intel Xeon Gold 6142", 16, 13000),
-    r"Xeon\s*Gold\s*6140": ("Intel Xeon Gold 6140", 18, 12500),
-    r"Xeon\s*Gold\s*6138": ("Intel Xeon Gold 6138", 20, 12000),
+    r"Xeon\s*Gold\s*6140": ("Intel Xeon Gold 6140", 18, 15500),
+    r"Xeon\s*Gold\s*6138": ("Intel Xeon Gold 6138", 20, 15500),
     r"Xeon\s*Gold\s*6136": ("Intel Xeon Gold 6136", 12, 11500),
     r"Xeon\s*Gold\s*6134": ("Intel Xeon Gold 6134", 8, 9000),
-    r"Xeon\s*Gold\s*6132": ("Intel Xeon Gold 6132", 14, 10000),
-    r"Xeon\s*Gold\s*6130": ("Intel Xeon Gold 6130", 16, 10000),
+    r"Xeon\s*Gold\s*6132": ("Intel Xeon Gold 6132", 14, 13000),
+    r"Xeon\s*Gold\s*6130": ("Intel Xeon Gold 6130", 16, 13000),
     r"Xeon\s*Gold\s*6126": ("Intel Xeon Gold 6126", 12, 8000),
-    r"Xeon\s*Gold\s*5220": ("Intel Xeon Gold 5220", 18, 12000),
-    r"Xeon\s*Gold\s*5218": ("Intel Xeon Gold 5218", 16, 10500),
+    r"Xeon\s*Gold\s*5220": ("Intel Xeon Gold 5220", 18, 13500),
+    r"Xeon\s*Gold\s*5218": ("Intel Xeon Gold 5218", 16, 12500),
     r"Xeon\s*Gold\s*5217": ("Intel Xeon Gold 5217", 8, 8500),
     r"Xeon\s*Gold\s*5215": ("Intel Xeon Gold 5215", 10, 7000),
     
-    r"Xeon\s*Silver\s*4316": ("Intel Xeon Silver 4316", 20, 14500),
-    r"Xeon\s*Silver\s*4314": ("Intel Xeon Silver 4314", 16, 13000),
+    r"Xeon\s*Silver\s*4316": ("Intel Xeon Silver 4316", 20, 17500),
+    r"Xeon\s*Silver\s*4314": ("Intel Xeon Silver 4314", 16, 15000),
     r"Xeon\s*Silver\s*4310": ("Intel Xeon Silver 4310", 12, 12000),
     r"Xeon\s*Silver\s*4216": ("Intel Xeon Silver 4216", 16, 10000),
-    r"Xeon\s*Silver\s*4214": ("Intel Xeon Silver 4214", 12, 8500),
-    r"Xeon\s*Silver\s*4210": ("Intel Xeon Silver 4210", 10, 6500),
-    r"Xeon\s*Silver\s*4116": ("Intel Xeon Silver 4116", 12, 7000),
-    r"Xeon\s*Silver\s*4114": ("Intel Xeon Silver 4114", 10, 6000),
-    r"Xeon\s*Silver\s*4110": ("Intel Xeon Silver 4110", 8, 5000),
+    r"Xeon\s*Silver\s*4214": ("Intel Xeon Silver 4214", 12, 9000),
+    r"Xeon\s*Silver\s*4210": ("Intel Xeon Silver 4210", 10, 7500),
+    r"Xeon\s*Silver\s*4116": ("Intel Xeon Silver 4116", 12, 8000),
+    r"Xeon\s*Silver\s*4114": ("Intel Xeon Silver 4114", 10, 7000),
+    r"Xeon\s*Silver\s*4110": ("Intel Xeon Silver 4110", 8, 5500),
     
     # Intel Xeon E5/E7 (older, commonly dual socket)
-    r"Xeon\s*E5-2699[Av]*\s*v?4": ("Intel Xeon E5-2699 v4", 22, 17000),
-    r"Xeon\s*E5-2697[Av]*\s*v?4": ("Intel Xeon E5-2697 v4", 18, 15500),
-    r"Xeon\s*E5-2696[Av]*\s*v?4": ("Intel Xeon E5-2696 v4", 22, 16000),
+    r"Xeon\s*E5-2699[Av]*\s*v?4": ("Intel Xeon E5-2699 v4", 22, 17500),
+    r"Xeon\s*E5-2697\s*v?4": ("Intel Xeon E5-2697 v4", 18, 15000),
+    r"Xeon\s*E5-2696[Av]*\s*v?4": ("Intel Xeon E5-2696 v4", 22, 17500),
     r"Xeon\s*E5-2695[Av]*\s*v?4": ("Intel Xeon E5-2695 v4", 18, 14000),
     r"Xeon\s*E5-2690[Av]*\s*v?4": ("Intel Xeon E5-2690 v4", 14, 12500),
     r"Xeon\s*E5-2680[Av]*\s*v?4": ("Intel Xeon E5-2680 v4", 14, 12000),
     r"Xeon\s*E5-2678[Av]*\s*v?3": ("Intel Xeon E5-2678 v3", 12, 9500),
     r"Xeon\s*E5-2670[Av]*\s*v?3": ("Intel Xeon E5-2670 v3", 12, 9000),
-    r"Xeon\s*E5-2660[Av]*\s*v?4": ("Intel Xeon E5-2660 v4", 14, 10000),
+    r"Xeon\s*E5-2660[Av]*\s*v?4": ("Intel Xeon E5-2660 v4", 14, 10500),
     r"Xeon\s*E5-2650[Av]*\s*v?4": ("Intel Xeon E5-2650 v4", 12, 9000),
     r"Xeon\s*E5-2640[Av]*\s*v?4": ("Intel Xeon E5-2640 v4", 10, 7500),
     r"Xeon\s*E5-2630[Av]*\s*v?4": ("Intel Xeon E5-2630 v4", 10, 6500),
@@ -322,22 +326,16 @@ CINEBENCH_R23_SCORES = {
     r"E5.?2650.*v3": ("Intel Xeon E5-2650 v3", 10, 8000),
     r"E5.?2650\s*0": ("Intel Xeon E5-2650", 8, 4500),
     r"E5.?2640\s*0": ("Intel Xeon E5-2640", 6, 3800),
-    r"E5.?2630.*v4": ("Intel Xeon E5-2630 v4", 10, 6500),
-    r"E5.?2650.*v4": ("Intel Xeon E5-2650 v4", 12, 9500),
     r"E5.?2658A.*v3": ("Intel Xeon E5-2658A v3", 12, 8500),
     r"E5.?2660.*v3": ("Intel Xeon E5-2660 v3", 10, 8000),
-    r"E5.?2660.*v4": ("Intel Xeon E5-2660 v4", 14, 10500),
     # Additional Core i5/i7 older
     r"i5.?4460": ("Intel Core i5-4460", 4, 3000),
     r"i7.?10700": ("Intel Core i7-10700", 8, 12500),
     r"i9.?13900F": ("Intel Core i9-13900F", 24, 38000),
     # More Xeon E5 v3/v4
-    r"E5.?2620.*v4": ("Intel Xeon E5-2620 v4", 8, 5500),
     r"E5.?2667.*v3": ("Intel Xeon E5-2667 v3", 8, 9500),
-    r"E5.?2670.*v3": ("Intel Xeon E5-2670 v3", 12, 10000),
     r"E5.?2673.*v4": ("Intel Xeon E5-2673 v4", 20, 14000),
     r"E5.?2676.*v3": ("Intel Xeon E5-2676 v3", 12, 10000),
-    r"E5.?2678.*v3": ("Intel Xeon E5-2678 v3", 12, 10500),
     r"E5.?2680.*v3": ("Intel Xeon E5-2680 v3", 12, 11000),
     r"E5.?2673.*v3": ("Intel Xeon E5-2673 v3", 12, 10500),
     r"E5.?2682.*v4": ("Intel Xeon E5-2682 v4", 16, 12000),
@@ -347,110 +345,74 @@ CINEBENCH_R23_SCORES = {
     r"E5.?2687W\s*0": ("Intel Xeon E5-2687W", 8, 8000),
     r"E5.?2690\s*0": ("Intel Xeon E5-2690", 8, 8500),
     r"E5.?2690.*v3": ("Intel Xeon E5-2690 v3", 12, 11500),
-    r"E5.?2690.*v4": ("Intel Xeon E5-2690 v4", 14, 14000),
-    r"Xeon\s*Phi.*7250": ("Intel Xeon Phi 7250", 68, 18000),
+    r"Xeon\s*Phi.*7250": ("Intel Xeon Phi 7250", 136, 18000),   # 68C x 4 threads: 136 keeps the socket inference at 1
     # AMD Threadripper 2000-series
     r"Threadripper\s*2920X": ("AMD Threadripper 2920X", 12, 15000),
-    r"Threadripper\s*2950X": ("AMD Threadripper 2950X", 16, 22000),
-    r"Threadripper\s*2970WX": ("AMD Threadripper 2970WX", 24, 28000),
-    r"Threadripper\s*2990WX": ("AMD Threadripper 2990WX", 32, 32000),
     # More Xeon E5
     r"E5.?1660.*v3": ("Intel Xeon E5-1660 v3", 8, 9000),
     r"E5.?2690.*v2": ("Intel Xeon E5-2690 v2", 10, 8000),
     r"E5.?2695.*v2": ("Intel Xeon E5-2695 v2", 12, 9500),
     r"E5.?2695.*v3": ("Intel Xeon E5-2695 v3", 14, 13000),
-    r"E5.?2695.*v4": ("Intel Xeon E5-2695 v4", 18, 15500),
     r"E5.?2696.*v3": ("Intel Xeon E5-2696 v3", 18, 15500),
-    r"E5.?2696.*v4": ("Intel Xeon E5-2696 v4", 22, 18000),
     r"E5.?2697.*v2": ("Intel Xeon E5-2697 v2", 12, 10000),
     r"E5.?2697.*v3": ("Intel Xeon E5-2697 v3", 14, 13500),
-    r"E5.?2697.*v4": ("Intel Xeon E5-2697 v4", 18, 16000),
     r"E5.?2698.*v3": ("Intel Xeon E5-2698 v3", 16, 15000),
     r"E5.?2698.*v4": ("Intel Xeon E5-2698 v4", 20, 17500),
     r"E5.?2699.*v3": ("Intel Xeon E5-2699 v3", 18, 16500),
-    r"E5.?2699.*v4": ("Intel Xeon E5-2699 v4", 22, 19000),
     # Intel Core i7-8xxx
-    r"i7.?8700": ("Intel Core i7-8700", 6, 9500),
+    r"i7.?8700": ("Intel Core i7-8700", 6, 8700),
     r"i7.?8086K": ("Intel Core i7-8086K", 6, 10000),
     # AMD Ryzen 5
     r"Ryzen\s*5\s*8400F": ("AMD Ryzen 5 8400F", 6, 13500),
     # Xeon Gold 6100-series (1st/2nd Gen Scalable)
-    r"Gold\s*6130": ("Intel Xeon Gold 6130", 16, 14000),
-    r"Gold\s*6132": ("Intel Xeon Gold 6132", 14, 13000),
     r"Gold\s*6133": ("Intel Xeon Gold 6133", 20, 17500),
-    r"Gold\s*6138": ("Intel Xeon Gold 6138", 20, 19000),
-    r"Gold\s*6140": ("Intel Xeon Gold 6140", 18, 18000),
-    r"Gold\s*6148": ("Intel Xeon Gold 6148", 20, 20000),
-    r"Gold\s*6150": ("Intel Xeon Gold 6150", 18, 18500),
-    r"Gold\s*6154": ("Intel Xeon Gold 6154", 18, 19500),
     # Xeon E5-4xxx / E7-xxxx
     r"E5.?4667.*v4": ("Intel Xeon E5-4667 v4", 18, 16000),
     r"E7.?4880.*v2": ("Intel Xeon E7-4880 v2", 15, 13000),
     r"E7.?8890.*v4": ("Intel Xeon E7-8890 v4", 24, 22000),
-    r"E5.?2640.*v4": ("Intel Xeon E5-2640 v4", 10, 7500),
     r"E5.?1620.*v4": ("Intel Xeon E5-1620 v4", 4, 6000),
     # Xeon Gold 62xx series (2nd/3rd Gen Scalable)
     r"Gold\s*6146": ("Intel Xeon Gold 6146", 12, 15000),
-    r"Gold\s*6226": ("Intel Xeon Gold 6226", 12, 14500),
-    r"Gold\s*6226R": ("Intel Xeon Gold 6226R", 16, 18000),
-    r"Gold\s*6242": ("Intel Xeon Gold 6242", 16, 18500),
+    r"Gold\s*6226R": ("Intel Xeon Gold 6226R", 16, 17000),
     r"Gold\s*6244": ("Intel Xeon Gold 6244", 8, 12000),
-    r"Gold\s*6248R?": ("Intel Xeon Gold 6248/R", 20, 21000),
+    r"Gold\s*6248R": ("Intel Xeon Gold 6248R", 24, 25000),
     r"Gold\s*6271C": ("Intel Xeon Gold 6271C", 24, 25000),
     r"Gold\s*6252": ("Intel Xeon Gold 6252", 24, 23000),
     r"Gold\s*6254": ("Intel Xeon Gold 6254", 18, 20500),
     r"Gold\s*6258R": ("Intel Xeon Gold 6258R", 28, 27000),
     r"Gold\s*6262V": ("Intel Xeon Gold 6262V", 24, 22000),
     # Xeon Gold 63xx/64xx (3rd/4th Gen Ice Lake/Sapphire Rapids)
-    r"Gold\s*6330": ("Intel Xeon Gold 6330", 28, 32000),
-    r"Gold\s*6338": ("Intel Xeon Gold 6338", 32, 38000),
     r"Gold\s*6342": ("Intel Xeon Gold 6342", 24, 29000),
-    r"Gold\s*6430": ("Intel Xeon Gold 6430", 32, 42000),
-    r"Gold\s*6438M": ("Intel Xeon Gold 6438M", 32, 45000),
-    r"Gold\s*6448Y": ("Intel Xeon Gold 6448Y", 32, 48000),
+    r"Gold\s*6438M": ("Intel Xeon Gold 6438M", 32, 38000),
+    r"Gold\s*6448Y": ("Intel Xeon Gold 6448Y", 32, 40000),
     # AMD Threadripper 1000-series
     r"Threadripper\s*1920X": ("AMD Threadripper 1920X", 12, 15000),
-    r"Threadripper\s*1950X": ("AMD Threadripper 1950X", 16, 20000),
     # Intel Core i5 misc
     r"i5.?7400": ("Intel Core i5-7400", 4, 4200),
     # Xeon Platinum Cloud/Azure/AWS variants
     r"Platinum\s*8272CL?": ("Intel Xeon Platinum 8272CL", 26, 32000),
     r"Platinum\s*8273CL": ("Intel Xeon Platinum 8273CL", 26, 33000),
     r"Platinum\s*8272L": ("Intel Xeon Platinum 8272L", 26, 32000),
-    r"Platinum\s*8352V": ("Intel Xeon Platinum 8352V", 36, 45000),
-    r"Platinum\s*8368": ("Intel Xeon Platinum 8368", 38, 52000),
+    r"Platinum\s*8352V": ("Intel Xeon Platinum 8352V", 36, 33000),
+    r"Platinum\s*8368": ("Intel Xeon Platinum 8368", 38, 41000),
     r"Platinum\s*8462Y\+?": ("Intel Xeon Platinum 8462Y+", 32, 45000),
-    r"Platinum\s*8470": ("Intel Xeon Platinum 8470", 52, 60000),
-    r"Platinum\s*8480\+?": ("Intel Xeon Platinum 8480+", 56, 68000),
     r"Platinum\s*8468": ("Intel Xeon Platinum 8468", 48, 58000),
     r"Platinum\s*8468V": ("Intel Xeon Platinum 8468V", 48, 55000),
     r"Platinum\s*8469C": ("Intel Xeon Platinum 8469C", 24, 35000),
     r"Platinum\s*8481C": ("Intel Xeon Platinum 8481C", 56, 65000),
     # Xeon Silver (common in Vast.ai)
-    r"Silver\s*4110": ("Intel Xeon Silver 4110", 8, 6500),
-    r"Silver\s*4116": ("Intel Xeon Silver 4116", 12, 8000),
-    r"Silver\s*4210": ("Intel Xeon Silver 4210", 10, 7500),
-    r"Silver\s*4310": ("Intel Xeon Silver 4310", 12, 12000),
-    r"Silver\s*4314": ("Intel Xeon Silver 4314", 16, 14500),
-    r"Silver\s*4316": ("Intel Xeon Silver 4316", 20, 17000),
     # Xeon E5-2680 v2 (older, but still common)
     r"E5.?2680.*v2": ("Intel Xeon E5-2680 v2", 10, 7000),
     # More Xeon W patterns (with ® handling)
     r"W.?2123": ("Intel Xeon W-2123", 4, 5500),
     r"W.?2133": ("Intel Xeon W-2133", 6, 7500),
-    r"W.?2145": ("Intel Xeon W-2145", 8, 9000),
-    r"W.?2175": ("Intel Xeon W-2175", 14, 16000),
     r"w7.?3445": ("Intel Xeon w7-3445", 24, 28000),
-    r"Silver\s*4114": ("Intel Xeon Silver 4114", 10, 7000),
-    r"Silver\s*4214R?": ("Intel Xeon Silver 4214/R", 12, 9000),
-    r"W.?2155": ("Intel Xeon W-2155", 10, 11000),
+    r"Silver\s*4214R": ("Intel Xeon Silver 4214R", 12, 9500),
     r"Pentium.*G6400": ("Intel Pentium Gold G6400", 2, 3000),
     # AMD Ryzen 3 / Ryzen 5 APU
     r"Ryzen\s*3\s*1200": ("AMD Ryzen 3 1200", 4, 3500),
     r"Ryzen\s*5\s*2400G": ("AMD Ryzen 5 2400G", 4, 5500),
     # Last remaining Xeons
-    r"Platinum\s*8160": ("Intel Xeon Platinum 8160", 24, 28000),
-    r"W.?3223": ("Intel Xeon W-3223", 8, 10000),
     # Intel Core i7
     r"i7.?14700F": ("Intel Core i7-14700F", 20, 33000),
     r"i9-14900K[SF]*": ("Intel Core i9-14900KS/KF/K", 24, 41000),
@@ -478,9 +440,9 @@ CINEBENCH_R23_SCORES = {
     r"i9-7900X": ("Intel Core i9-7900X", 10, 13000),
     
     # Intel Xeon 5th Gen Scalable (Emerald Rapids / Granite Rapids)
-    r"Gold\s*6530": ("Intel Xeon Gold 6530", 32, 42000),
-    r"Gold\s*6538Y\+?": ("Intel Xeon Gold 6538Y+", 32, 45000),
-    r"Gold\s*6554S": ("Intel Xeon Gold 6554S", 36, 48000),
+    r"Gold\s*6530": ("Intel Xeon Gold 6530", 32, 38000),
+    r"Gold\s*6538Y\+?": ("Intel Xeon Gold 6538Y+", 32, 39000),
+    r"Gold\s*6554S": ("Intel Xeon Gold 6554S", 36, 43500),
     r"Platinum\s*8558": ("Intel Xeon Platinum 8558", 48, 58000),
     r"Platinum\s*8570": ("Intel Xeon Platinum 8570", 56, 68000),
     r"Platinum\s*8580": ("Intel Xeon Platinum 8580", 60, 72000),
@@ -493,7 +455,7 @@ CINEBENCH_R23_SCORES = {
     r"i7-11700K[F]*": ("Intel Core i7-11700KF/K", 8, 14500),
     r"i7-10700K[F]*": ("Intel Core i7-10700KF/K", 8, 12500),
     r"i7-9700K[F]*": ("Intel Core i7-9700KF/K", 8, 9500),
-    r"i7-8700K": ("Intel Core i7-8700K", 6, 9000),
+    r"i7-8700K": ("Intel Core i7-8700K", 6, 9300),
     r"i7-7820X": ("Intel Core i7-7820X", 8, 10000),
     r"i7-7800X": ("Intel Core i7-7800X", 6, 8000),
     r"i7-6950X": ("Intel Core i7-6950X", 10, 14000),
@@ -533,10 +495,9 @@ CINEBENCH_R23_SCORES = {
     # Additional missing CPUs discovered from Vast.ai (handles ® and ™ chars)
     r"i5.?10400": ("Intel Core i5-10400F", 6, 9000),
     r"i5.?14500": ("Intel Core i5-14500", 14, 22000),
-    r"6767P": ("Intel Xeon 6767P", 48, 55000),
-    r"6747P": ("Intel Xeon 6747P", 32, 42000),
+    r"6767P": ("Intel Xeon 6767P", 64, 68000),
+    r"6747P": ("Intel Xeon 6747P", 48, 52000),
     r"E5.?2650.*v2": ("Intel Xeon E5-2650 v2", 8, 5500),
-    r"E5.?2680.*v4": ("Intel Xeon E5-2680 v4", 14, 12000),
     r"E5.?2686.*v4": ("Intel Xeon E5-2686 v4", 18, 16000),
     r"Gold\s*5115": ("Intel Xeon Gold 5115", 10, 8000),
     r"Platinum\s*8480C": ("Intel Xeon Platinum 8480C", 56, 54000),
@@ -590,14 +551,14 @@ CINEBENCH_R23_SCORES = {
     
     # Intel Xeon Gold/Platinum 4th/5th gen
     r"Gold\s*5118": ("Intel Xeon Gold 5118", 12, 10000),
-    r"Gold\s*5220R": ("Intel Xeon Gold 5220R", 24, 22000),
+    r"Gold\s*5220R": ("Intel Xeon Gold 5220R", 24, 20000),
     r"Gold\s*5317": ("Intel Xeon Gold 5317", 12, 14000),
     r"Gold\s*5416S": ("Intel Xeon Gold 5416S", 16, 18000),
-    r"Gold\s*5418Y": ("Intel Xeon Gold 5418Y", 24, 28000),
+    r"Gold\s*5418Y": ("Intel Xeon Gold 5418Y", 24, 23000),
     r"Gold\s*6434": ("Intel Xeon Gold 6434", 8, 12000),
     r"6548Y\+?": ("Intel Xeon Gold 6548Y+", 32, 42000),
     r"Platinum\s*8163": ("Intel Xeon Platinum 8163", 24, 24000),
-    r"Platinum\s*8490H": ("Intel Xeon Platinum 8490H", 60, 80000),
+    r"Platinum\s*8490H": ("Intel Xeon Platinum 8490H", 60, 63000),
     r"Silver\s*4410Y": ("Intel Xeon Silver 4410Y", 12, 14000),
     
     # AMD Ryzen (additional)
@@ -625,7 +586,7 @@ CINEBENCH_R23_SCORES = {
     # Misc
     r"FX.?9590": ("AMD FX-9590", 8, 3500),
     r"Athlon\s*300GE": ("AMD Athlon 300GE", 2, 1500),
-    r"Xeon\s*Phi.*7210": ("Intel Xeon Phi 7210", 64, 12000),
+    r"Xeon\s*Phi.*7210": ("Intel Xeon Phi 7210", 128, 12000),   # 64C with 4 threads per core: 128 makes the 2-threads-per-core socket inference see 1 socket
     
     # Additional discovered 2026-01 round 2
     r"E5.?2620\s*0": ("Intel Xeon E5-2620", 6, 3500),
@@ -634,8 +595,143 @@ CINEBENCH_R23_SCORES = {
     r"Gold\s*6122": ("Intel Xeon Gold 6122", 8, 7500),
     r"Threadripper\s*PRO\s*9985WX": ("AMD Threadripper PRO 9985WX", 64, 120000),
     r"E5.?2660.*v2": ("Intel Xeon E5-2660 v2", 10, 7000),
+    # Added 2026-12-11: CPUs on Vast with no entry. "est." = scaled from the named sibling by cores and clocks;
+    # server R23 runs are rare, so treat every server score as +-15% and measure with vast-bench.sh before renting.
+    r"EPYC\s*9745": ("AMD EPYC 9745", 128, 145000),            # est. Zen 5c, from 9755 x clocks
+    r"EPYC\s*9575F": ("AMD EPYC 9575F", 64, 106000),           # est. from 9555 x clocks
+    r"EPYC\s*9535": ("AMD EPYC 9535", 64, 87000),              # est. from 9555
+    r"EPYC\s*9355": ("AMD EPYC 9355", 32, 52000),              # est. from 9335
+    r"EPYC\s*9015": ("AMD EPYC 9015", 8, 14000),               # est. from 9115
+    r"EPYC\s*7Q83": ("AMD EPYC 7Q83", 64, 68000),              # est. like 7K83 / 7Y83
+    r"EPYC\s*7V73X": ("AMD EPYC 7V73X", 64, 75000),            # est. like 7773X (Milan-X)
+    r"EPYC\s*73F3": ("AMD EPYC 73F3", 16, 21500),              # est. from 7343
+    r"EPYC\s*7272": ("AMD EPYC 7272", 12, 12500),              # est. Zen 2, from 7282
+    r"EPYC\s*7232P?": ("AMD EPYC 7232P", 8, 8300),             # est. Zen 2, from 7252
+    r"EPYC\s*8434P?": ("AMD EPYC 8434P", 48, 52000),           # est. Zen 4c, from 8224P
+    r"Threadripper\s*7980X": ("AMD Threadripper 7980X", 64, 98000),   # STH 97,163; overclocking.com 98,427
+    r"Threadripper\s*PRO\s*9965WX": ("AMD Threadripper PRO 9965WX", 24, 57000),   # est. from 9960X
+    r"Ryzen\s*9\s*5900XT": ("AMD Ryzen 9 5900XT", 16, 27500),   # est. 16-core 5950X at lower clocks
+    r"Xeon\s*6760P": ("Intel Xeon 6760P", 64, 65000),          # est. from 6767P
+    r"Xeon\s*6768P": ("Intel Xeon 6768P", 64, 67000),          # est. from 6767P
+    r"Xeon\s*6776P": ("Intel Xeon 6776P", 64, 66000),          # est. from 6767P
+    r"Xeon\s*6740P": ("Intel Xeon 6740P", 48, 50000),          # est. from 6747P
+    r"Xeon\s*6530P": ("Intel Xeon 6530P", 32, 36000),          # est.
+    r"Xeon\s*6520P": ("Intel Xeon 6520P", 24, 29000),          # est.
+    r"Xeon\s*6515P": ("Intel Xeon 6515P", 16, 19000),          # est.
+    r"Platinum\s*8559C": ("Intel Xeon Platinum 8559C", 48, 56000),   # est. from 8558
+    r"Platinum\s*8563C": ("Intel Xeon Platinum 8563C", 52, 60000),   # est. from 8558
+    r"Gold\s*6542Y": ("Intel Xeon Gold 6542Y", 24, 30000),     # est. from 6548Y+
+    r"Gold\s*6526Y": ("Intel Xeon Gold 6526Y", 16, 21000),     # est. from 6548Y+
+    r"Platinum\s*8375C": ("Intel Xeon Platinum 8375C", 32, 36000),   # est. from 8370C
+    r"Platinum\s*8347C": ("Intel Xeon Platinum 8347C", 36, 34000),   # est. from 8352V
+    r"Gold\s*6336Y": ("Intel Xeon Gold 6336Y", 24, 24000),     # est. from 6342
+    r"Platinum\s*8268": ("Intel Xeon Platinum 8268", 24, 24500),   # est. from 8260
+    r"Gold\s*5218R": ("Intel Xeon Gold 5218R", 20, 16000),     # est. from 5218
+    r"Gold\s*5120": ("Intel Xeon Gold 5120", 14, 10500),       # est. from 5118
+    r"E5.?2697A\s*v4": ("Intel Xeon E5-2697A v4", 16, 14500),  # est. from 2697 v4
+    r"E5.?2667\s*v4": ("Intel Xeon E5-2667 v4", 8, 8100),      # est. from 2667 v3
+    r"E5.?2618L\s*v4": ("Intel Xeon E5-2618L v4", 10, 7000),   # est. from 2630 v4
+    r"E5.?1650\s*v3": ("Intel Xeon E5-1650 v3", 6, 6200),      # est. from 1650 v4
+    r"E5.?1680\s*v3": ("Intel Xeon E5-1680 v3", 8, 7800),      # est. from 1660 v3
+    r"E5.?2630\s*v3": ("Intel Xeon E5-2630 v3", 8, 5900),      # est. from 2630 v4
+    r"E5.?2670\s*0\b": ("Intel Xeon E5-2670", 8, 6000),        # est. Sandy Bridge, from E5-2690
+    r"Xeon\s*W-2223": ("Intel Xeon W-2223", 4, 4500),          # est. from W-2225
+    r"Xeon\s*w5-3535X": ("Intel Xeon w5-3535X", 20, 31000),    # est. from w5-3435X
+    r"Xeon\s*w7-3545": ("Intel Xeon w7-3545", 24, 37000),      # est. from w7-3455
+    r"i9.?14900": ("Intel Core i9-14900", 24, 32000),           # est. non-K, power-limited
+    r"i9.?9900": ("Intel Core i9-9900", 8, 11500),              # est. non-K
+    r"i9.?9820X": ("Intel Core i9-9820X", 10, 12500),           # est.
+    r"i9.?12900H": ("Intel Core i9-12900H", 14, 17500),         # est. mobile
+    r"Ultra\s*7\s*270K": ("Intel Core Ultra 7 270K Plus", 24, 40000),   # est. 8P+16E, like the 285K
+    r"Ultra\s*7\s*265F": ("Intel Core Ultra 7 265F", 20, 31000),       # est. 65 W 265K
+    r"Ultra\s*5\s*225F": ("Intel Core Ultra 5 225F", 10, 18000),       # est.
+    r"i5.?9500": ("Intel Core i5-9500", 6, 6200),               # est.
+    r"i7.?4771": ("Intel Core i7-4771", 4, 4300),               # est. Haswell
+    r"i3.?4130": ("Intel Core i3-4130", 2, 2000),               # est. Haswell
+    r"Celeron\s*G3900": ("Intel Celeron G3900", 2, 1300),       # est. Skylake, no SMT
+    # Added 2026-12-11 (second pass, over all 5,273 amd64 offers incl. unrentable). All est., scaled from siblings.
+    r"EPYC\s*9274F": ("AMD EPYC 9274F", 24, 42000),            # from 9254 x clocks
+    r"EPYC\s*9475F": ("AMD EPYC 9475F", 48, 82000),            # from 9455 x clocks
+    r"EPYC\s*9T24": ("AMD EPYC 9T24", 96, 115000),             # custom Genoa, like 9B14 / 9R14
+    r"EPYC\s*7303": ("AMD EPYC 7303", 16, 16500),              # from 7313
+    r"Platinum\s*8164": ("Intel Xeon Platinum 8164", 26, 20500),    # Skylake-SP
+    r"Platinum\s*8173M": ("Intel Xeon Platinum 8173M", 28, 22000),  # Skylake-SP
+    r"Platinum\s*8259CL": ("Intel Xeon Platinum 8259CL", 24, 22500),   # Cascade Lake (AWS)
+    r"Platinum\s*8336C": ("Intel Xeon Platinum 8336C", 32, 33000),  # Ice Lake custom, like 8352
+    r"Platinum\s*8562Y": ("Intel Xeon Platinum 8562Y+", 32, 43000),    # Emerald Rapids, like 6548Y+
+    r"Gold\s*6438Y": ("Intel Xeon Gold 6438Y+", 32, 36000),    # Sapphire Rapids, like 6438M
+    r"Gold\s*6438N": ("Intel Xeon Gold 6438N", 32, 33000),     # Sapphire Rapids
+    r"Gold\s*6444Y": ("Intel Xeon Gold 6444Y", 16, 22000),     # Sapphire Rapids
+    r"Gold\s*5412U": ("Intel Xeon Gold 5412U", 24, 23000),     # like 5418Y
+    r"Gold\s*5415\+?": ("Intel Xeon Gold 5415+", 8, 10000),    # Sapphire Rapids
+    r"Silver\s*4514Y": ("Intel Xeon Silver 4514Y", 16, 15000), # Emerald Rapids
+    r"Silver\s*4215R": ("Intel Xeon Silver 4215R", 8, 8500),   # Cascade Lake
+    r"Silver\s*4108": ("Intel Xeon Silver 4108", 8, 4900),     # Skylake-SP
+    r"Gold\s*6128": ("Intel Xeon Gold 6128", 6, 6400),         # Skylake-SP
+    r"Gold\s*6234": ("Intel Xeon Gold 6234", 8, 9400),         # Cascade Lake
+    r"Xeon\s*6787P": ("Intel Xeon 6787P", 86, 85000),          # Granite Rapids, vs 6960P
+    r"Xeon\s*6952P": ("Intel Xeon 6952P", 96, 100000),         # Granite Rapids-AP, vs 6960P
+    r"Xeon\s*6745P": ("Intel Xeon 6745P", 32, 40000),          # Granite Rapids
+    r"Xeon\s*6730P": ("Intel Xeon 6730P", 32, 36000),          # Granite Rapids
+    r"Xeon\s*6724P": ("Intel Xeon 6724P", 16, 22000),          # Granite Rapids
+    r"Xeon\s*w9-3595X": ("Intel Xeon w9-3595X", 60, 76000),    # from w9-3495X
+    r"Xeon\s*w7-2595X": ("Intel Xeon w7-2595X", 26, 39000),    # from w7-2495X
+    r"Xeon\s*w5-3425": ("Intel Xeon w5-3425", 12, 18000),      # from w5-3435X
+    r"Xeon\s*w3-2435": ("Intel Xeon w3-2435", 8, 11500),       # Sapphire Rapids-W
+    r"Xeon\s*W-2102": ("Intel Xeon W-2102", 4, 2500),          # no turbo, no SMT
+    r"E5.?2687W\s*v3": ("Intel Xeon E5-2687W v3", 10, 9400),   # Haswell
+    r"E5.?2603\s*v3": ("Intel Xeon E5-2603 v3", 6, 2100),      # Haswell, no turbo, no SMT
+    r"E5.?2665\s*0\b": ("Intel Xeon E5-2665", 8, 5600),         # Sandy Bridge
+    r"E5.?2630\s*0\b": ("Intel Xeon E5-2630", 6, 3700),         # Sandy Bridge
+    r"E5.?4650\s*0\b": ("Intel Xeon E5-4650", 8, 6000),         # Sandy Bridge
+    r"E3.?1230\s*v3": ("Intel Xeon E3-1230 v3", 4, 4000),      # Haswell
+    r"E3.?1240\s*v6": ("Intel Xeon E3-1240 v6", 4, 4800),      # Kaby Lake
+    r"E3.?1275(?!\s*v)": ("Intel Xeon E3-1275", 4, 3600),      # Sandy Bridge
+    r"X5660": ("Intel Xeon X5660", 6, 3500),                    # Westmere
+    r"i7.?9700": ("Intel Core i7-9700", 8, 9000),               # no SMT
+    r"i5.?8400": ("Intel Core i5-8400", 6, 6000),               # no SMT
+    r"i9.?12900(?![KHF])": ("Intel Core i9-12900", 16, 23000),  # 65 W
+    r"i7.?13700F": ("Intel Core i7-13700F", 16, 29000),
+    r"i5.?12500": ("Intel Core i5-12500", 6, 12500),
+    r"i7.?12800H": ("Intel Core i7-12800H", 14, 15500),         # mobile
+    r"i9.?11900F": ("Intel Core i9-11900F", 8, 14000),
+    r"i9.?10900F": ("Intel Core i9-10900F", 10, 14000),
+    r"Ultra\s*9\s*285HX": ("Intel Core Ultra 9 285HX", 24, 33000),   # mobile
+    r"Ultra\s*9\s*285(?![KH])": ("Intel Core Ultra 9 285", 24, 36000),   # 65 W
+    r"Ultra\s*7\s*265(?![KF])": ("Intel Core Ultra 7 265", 20, 30000),   # 65 W
+    r"Ultra\s*5\s*250K": ("Intel Core Ultra 5 250K Plus", 18, 29000),   # 6P+12E
+    r"Ultra\s*5\s*235": ("Intel Core Ultra 5 235", 14, 21000),
+    r"Ultra\s*5\s*225(?!F)": ("Intel Core Ultra 5 225", 10, 18000),
+    r"Ryzen\s*5\s*9600(?!X)": ("AMD Ryzen 5 9600", 6, 14500),
+    r"Ryzen\s*5\s*7500X3D": ("AMD Ryzen 5 7500X3D", 6, 13500),
+    r"Ryzen\s*9\s*PRO\s*7945": ("AMD Ryzen 9 PRO 7945", 12, 26000),
+    r"Ryzen\s*AI\s*9\s*HX\s*(PRO\s*)?370": ("AMD Ryzen AI 9 HX 370", 12, 20000),   # mobile
+    r"Ryzen\s*[79]\s*(8845HS|8745HS|8945H|7940HS)": ("AMD Ryzen 8845HS-class", 8, 16500),   # mobile
+    r"Ryzen\s*5\s*PRO\s*4650G": ("AMD Ryzen 5 PRO 4650G", 6, 9000),
+    r"Ryzen\s*5\s*4600GE": ("AMD Ryzen 5 4600GE", 6, 8000),
+    r"Ryzen\s*5\s*PRO\s*6650H": ("AMD Ryzen 5 PRO 6650H", 6, 10000),   # mobile
 }
 
+
+# AMD engineering samples appear on Vast as "AMD Eng Sample: 100-000000894-04" or "...: 100-000000425_37/24_N": the
+# OPN, a stepping, and sometimes boost/base clocks in 100 MHz. They can be great value. Each OPN maps to the retail
+# chip it previews, scored at ES_FACTOR of that chip (Ben, 2026-12-11: "match the non-ES chip and trim ~20%"); ES parts
+# usually run lower clocks than retail. Evidence as of 2026-12-11; "inferred" = from Vast's thread count and clock only.
+# To add one: take the threads and cpu_ghz from `vastai search offers ... --raw`, or search the OPN on Geekbench /
+# OpenBenchmarking / valid.x86.fr. An unmapped OPN stays unscored and is listed under "Unknown CPUs".
+# Intel samples show up only as "Genuine" (no model), so they cannot be mapped.
+ES_FACTOR = 0.8
+AMD_ES_OPN_TO_RETAIL = {
+    "100-000000020": "AMD EPYC 7702",   # inferred: Rome-era OPN, _30/20 clocks, 128 threads -> 64C
+    "100-000000053": "AMD EPYC 7742",   # the 7742's retail OPN; _32/20 clocks, 256 threads = 2 x 64C
+    "100-000000054": "AMD EPYC 7502",   # the 7502's retail OPN; 32C/64T (valid.x86.fr), _32/24 clocks
+    "100-000000425": "AMD EPYC 7763",   # 64C/128T Milan (Geekbench, CPU-Z), _37/24 clocks
+    "100-000000894": "AMD EPYC 9654",   # inferred: 3.71 GHz, 192 / 384 threads -> 96C Genoa
+    "100-000000896": "AMD EPYC 9554",   # inferred: Genoa OPN run, 3.61 GHz, 256 threads -> 2 x 64C
+    "100-000000897": "AMD EPYC 9334",   # 32C/64T on an SP5 board, 2.55 GHz base (OpenBenchmarking)
+    "100-000001247": "AMD EPYC 9754",   # inferred: 3.25 GHz, 256 threads -> 128C Bergamo
+    "100-000001535": "AMD EPYC 9755",   # inferred: 4.06 GHz, 512 threads -> 2 x 128C Turin
+}
 
 @dataclass
 class VastInstance:
@@ -668,19 +764,40 @@ class VastInstance:
     cost_per_cinebench_point_bid: Optional[float] = None  # Cost efficiency at min_bid price
 
 
+def _normalize_cpu_name(cpu_name: str) -> str:
+    """Vast reports names like 'Xeon\u00ae Gold 6138 ' or 'Core\u2122 i9-14900K'; drop the marks and extra spaces."""
+    return re.sub(r"\s+", " ", re.sub(r"[\u00ae\u2122]|\((?:R|TM)\)", "", cpu_name)).strip()
+
+
 def lookup_cinebench_score(cpu_name: str) -> tuple[Optional[str], Optional[int], Optional[int]]:
     """
     Look up the Cinebench R23 multi-thread score for a given CPU name.
     Returns (matched_name, core_count, score) or (None, None, None) if not found.
+
+    The most specific pattern wins: the match that reaches furthest into the name (so 'Gold 6226R' takes the 6226R
+    entry, not the 6226 one, and '5900XT' beats '5900X'), then the longest match, then the earlier entry.
     """
     if not cpu_name:
         return None, None, None
-    
-    for pattern, (display_name, cores, score) in CINEBENCH_R23_SCORES.items():
-        if re.search(pattern, cpu_name, re.IGNORECASE):
-            return display_name, cores, score
-    
-    return None, None, None
+
+    name = _normalize_cpu_name(cpu_name)
+    es = re.search(r"Eng\s*Sample:?\s*(100-\d{9})", name, re.IGNORECASE)
+    if es:
+        retail = AMD_ES_OPN_TO_RETAIL.get(es.group(1))
+        matched, cores, score = lookup_cinebench_score(retail) if retail else (None, None, None)
+        if matched is None:
+            return None, None, None
+        return f"{matched} ES x{ES_FACTOR:g}", cores, int(score * ES_FACTOR)
+
+    best, best_key = None, None
+    for pattern, entry in CINEBENCH_R23_SCORES.items():
+        m = re.search(pattern, name, re.IGNORECASE)
+        if m:
+            key = (m.end(), m.end() - m.start())
+            if best_key is None or key > best_key:
+                best, best_key = entry, key
+
+    return best if best else (None, None, None)
 
 
 def infer_socket_count(vast_cores: int, spec_cores: int) -> int:
@@ -775,6 +892,14 @@ def process_offers(offers: list[dict]) -> list[VastInstance]:
                 total_score = int(machine_total_score * fraction)
             else:
                 total_score = machine_total_score
+
+            # A listing with fewer threads than one socket has (server parts run 2 threads per core) is a slice of
+            # the chip, typically a cloud VM resold on Vast: credit the threads it has, not the whole socket.
+            # (2026-12-11: 99 of ~1,870 server offers were slices credited with a full socket, up to 4x too much.)
+            if (re.search(r"EPYC|Xeon", matched_name) and not re.search(r"Xeon 6\d{3}E", matched_name)
+                    and vast_cores < 2 * spec_cores):
+                threads = vast_cores_effective if 0 < vast_cores_effective < vast_cores else vast_cores
+                total_score = int(cb_score * threads / (2 * spec_cores))
         
         # Calculate cost per Cinebench point (lower is better)
         cost_per_cb = None
