@@ -6,8 +6,10 @@ Handles single and dual socket detection automatically.
 
 conda run -n vast-manager python vast-manager.py --rentable-only --cpu-arch amd64 --include-unverified --show-all --show-bids
 (Without --rentable-only it also ranks offers that cannot be rented right now.)
-Data-heavy work (e.g. SAT cube trees pulling certificates home): add --egress-gb-per-kcb-hour 0.12 --disk-gb 30, so
-the ranking counts each host's bandwidth and storage prices, which vary 30x and can be most of the bill.
+Data-heavy work: add --egress-gb-per-kcb-hour 0.045 --disk-gb 30, so the ranking counts each host's bandwidth and
+storage prices, which vary 30x.
+Our SAT solver: rank with --sat --disk-gb 30. It uses measured per-thread speed (sat-factors.tsv, written by the Vast
+kit's sat_probe.py), because Cinebench does not predict this solver.
 
 Renting, bidding, the safety net and benchmarking: .claude/skills/ramsey-vast-ai/SKILL.md (in the ramsey workspace).
 
@@ -1011,6 +1013,135 @@ def print_results(instances: list[VastInstance], top_n: int = 25, min_reliabilit
             print(f"  - {cpu}")
 
 
+# SAT-solver value (2026-12-11). Cinebench does not predict our SAT solver.
+# - Two Zen 5 boxes agreed per thread but differed 2x per Cinebench point.
+# - A dual-socket Zen 2 EPYC ran 6x slower per lane than the M4.
+# So --sat ranks by measured per-thread speed from sat-factors.tsv, one row per measurement: the Vast kit's
+# sat_probe.py, or a validation tree compared by compare_val.py.
+#   per_thread = M4 lanes per box lane, with every lane busy
+#   box throughput in M4 lanes = lanes x per_thread, where lanes ~ the cgroup quota (96% of the threads on the trial
+#   boxes)
+SAT_TABLE_DEFAULT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                                                  "single-flip-check", "results", "vast-trial-20261211", "sat-factors.tsv"))
+SAT_SEED = [  # used when the table is missing: the 2026-12-11 trial boxes (cpu_name, sockets, per_thread)
+    ("AMD Ryzen Threadripper PRO 9995WX 96-Cores", 1, 1.042),
+    ("AMD Ryzen 9 9900X 12-Core Processor", 1, 0.855),
+    ("AMD EPYC 7B12 64-Core Processor", 2, 0.163),
+]
+LANES_PER_THREAD = 0.96
+SAT_GENERATIONS = [  # (class, pattern on the table's display name); the first match wins
+    ("zen5", r"EPYC [49][0-9A-Z]{2}5|Threadripper (PRO )?9[0-9]{3}|Ryzen [0-9]+ (PRO )?9[0-9]{3}"),
+    ("zen4", r"EPYC [489][0-9A-Z]{2}4|Threadripper (PRO )?7[0-9]{3}|Ryzen [0-9]+ (PRO )?[78][0-9]{3}"),
+    ("zen3", r"EPYC 7[0-9A-Z]{2}3|Threadripper (PRO )?5[0-9]{3}|Ryzen [0-9]+ (PRO )?5[0-9]{3}"),
+    ("zen2", r"EPYC 7[0-9A-Z]{2}2|Threadripper (PRO )?3[0-9]{3}|Ryzen [0-9]+ (PRO )?[34][0-9]{3}"),
+    ("zen1", r"EPYC 7[0-9A-Z]{2}1|Threadripper [12][0-9]{3}|Ryzen [0-9]+ (PRO )?[12][0-9]{3}"),
+    ("intel-ddr5", r"(Gold|Platinum|Silver|Bronze) [0-9][45][0-9]{2}|Xeon 6[0-9]{3}|Xeon w[0-9]-|Core Ultra"),
+    ("intel-hybrid", r"Core i[3579]-1[234][0-9]{3}"),
+    ("intel-ddr4", r"E[357]-[0-9]{4}|(Gold|Platinum|Silver|Bronze) [0-9][123][0-9]{2}|Xeon W-|Core i[3579]-"),
+]
+
+
+def sat_class(display_name: Optional[str], sockets: int) -> str:
+    """CPU generation and memory class plus sockets, e.g. 'zen5-1s', 'zen2-2s', 'intel-ddr4-2s'; '' if unknown."""
+    for gen, pat in SAT_GENERATIONS:
+        if display_name and re.search(pat, display_name):
+            return f"{gen}-{max(1, sockets)}s"
+    return ""
+
+
+def load_sat_factors(path: Optional[str]) -> tuple[dict, dict]:
+    """Per-thread factors by CPU model and by class: the lower median of the measurements (a conservative pick).
+
+    Columns are found by the header's names. A row with bad solves (a zero, a timeout or no result on a closed
+    reference cube) is skipped: it measured a broken build or box, not a CPU."""
+    rows = []
+    if path and os.path.exists(path):
+        col = None
+        for line in open(path):
+            f = line.rstrip("\n").split("\t")
+            if col is None:
+                col = {name: k for k, name in enumerate(f)}
+                continue
+            try:
+                if "bad" in col and len(f) > col["bad"] and f[col["bad"]] not in ("0", "-"):
+                    continue
+                rows.append((f[col["cpu_name"]], int(f[col["sockets"]]), float(f[col["per_thread"]])))
+            except (KeyError, IndexError, ValueError):
+                continue
+    else:
+        rows = list(SAT_SEED)
+    by_model, by_class = {}, {}
+    for name, sockets, per_thread in rows:
+        disp = lookup_cinebench_score(name)[0]
+        if not disp:
+            continue                      # e.g. the Apple M4 reference row
+        by_model.setdefault(disp, []).append(per_thread)
+        c = sat_class(disp, sockets)
+        if c:
+            by_class.setdefault(c, []).append(per_thread)
+    low_median = lambda xs: sorted(xs)[(len(xs) - 1) // 2]
+    return ({k: low_median(v) for k, v in by_model.items()}, {k: low_median(v) for k, v in by_class.items()})
+
+
+def sat_score(inst: VastInstance, model_f: dict, class_f: dict, egress_gb_per_m4eq_hour: float,
+              ingress_gb_per_hour: float, disk_gb: float, show_bids: bool) -> Optional[dict]:
+    """Projected SAT throughput (in M4 lanes) and total cost of one offer; None without a known CPU or price."""
+    disp = inst.cinebench_match
+    comp = inst.min_bid if show_bids else (inst.dph_base or inst.dph_total)
+    if not disp or not comp or comp <= 0:
+        return None
+    threads = inst.cpu_cores_effective if 0 < inst.cpu_cores_effective < inst.cpu_cores else inst.cpu_cores
+    lanes = max(1, int(threads * LANES_PER_THREAD))
+    cls = sat_class(disp, inst.socket_count)
+    if disp in model_f:
+        factor, source = model_f[disp], "model"
+    elif cls in class_f:
+        factor, source = class_f[cls], "class"
+    else:
+        factor, source = None, "unmeasured"
+    m4eq = lanes * factor if factor else None
+    stor = inst.storage_cost * disk_gb / 730.0
+    net = inst.inet_down_cost * ingress_gb_per_hour + (inst.inet_up_cost * egress_gb_per_m4eq_hour * m4eq if m4eq else 0.0)
+    total = comp + stor + net
+    return {"lanes": lanes, "factor": factor, "source": source, "cls": cls or "?", "m4eq": m4eq, "total": total,
+            "comp": comp, "hidden": (stor + net) / total, "per_m4eq": total / m4eq if m4eq else None,
+            "per_lane": total / lanes}
+
+
+def print_sat_results(instances: list[VastInstance], scores: dict, top_n: int, min_reliability: float,
+                      show_bids: bool, table: str):
+    """Rank by $ per M4-equivalent lane-hour; list the best unmeasured offers to probe separately."""
+    ok = [i for i in instances if scores.get(i.id) and i.reliability >= min_reliability]
+    measured = sorted((i for i in ok if scores[i.id]["m4eq"]), key=lambda i: scores[i.id]["per_m4eq"])
+    unmeasured = sorted((i for i in ok if not scores[i.id]["m4eq"]), key=lambda i: scores[i.id]["per_lane"])
+    kind = "INTERRUPTIBLE (BID)" if show_bids else "ON-DEMAND"
+    print("\n" + "=" * 165)
+    print(f"SAT RANKING - {kind}: $ per M4-equivalent lane-hour = total $/hr / (lanes x measured per-thread factor)")
+    print(f"factors: {table}; 'model' = this CPU measured, 'class' = its generation/memory class measured; "
+          f"total includes projected network + storage")
+    print("=" * 165)
+    comp_hdr = "Bid$/hr" if show_bids else "Comp$/hr"
+    hdr = (f"{'Rank':<5} {'ID':<9} {'$/M4eq-h':<9} {'Total$/hr':<10} {comp_hdr:<9} {'M4-eq':<7} {'Factor':<13} "
+           f"{'Lanes':<6} {'Hidden':<7} {'Up$/GB':<9} {'CPU':<28} {'Class':<15} {'Rel%':<5}")
+    print("\n" + hdr)
+    print("-" * 165)
+    for k, inst in enumerate(measured[:top_n], 1):
+        sc = scores[inst.id]
+        flag = "!" if inst.inet_up_cost >= 0.03 else " "
+        print(f"{k:<5} {inst.id:<9} ${sc['per_m4eq']:<8.5f} ${sc['total']:<9.3f} ${sc['comp']:<8.3f} {sc['m4eq']:<7.1f} "
+              f"{sc['factor']:.3f} {sc['source']:<7} {sc['lanes']:<6} {sc['hidden']:>5.0%}  ${inst.inet_up_cost:<7.4f}{flag} "
+              f"{(inst.cinebench_match or '?')[:27]:<28} {sc['cls']:<15} {inst.reliability*100:>4.0f}%")
+    if unmeasured:
+        print(f"\nUNMEASURED classes: probe before committing (sat_probe.py, ~3 min). Cheapest per lane:")
+        print(f"{'ID':<9} {'$/lane-h':<9} {'Total$/hr':<10} {'Lanes':<6} {'CPU':<28} {'Class':<15} {'Rel%':<5}")
+        for inst in unmeasured[:10]:
+            sc = scores[inst.id]
+            print(f"{inst.id:<9} ${sc['per_lane']:<8.5f} ${sc['total']:<9.3f} {sc['lanes']:<6} "
+                  f"{(inst.cinebench_match or '?')[:27]:<28} {sc['cls']:<15} {inst.reliability*100:>4.0f}%")
+    print(f"\nSUMMARY: {len(instances)} offers | {len(measured)} with a measured model or class | "
+          f"{len(unmeasured)} unmeasured")
+
+
 def main():
     import argparse
     
@@ -1026,12 +1157,21 @@ def main():
     parser.add_argument("--cpu-arch", choices=["amd64", "arm64"], help="Filter by CPU architecture")
     parser.add_argument("--egress-gb-per-kcb-hour", type=float, default=0.0,
                         help="Projected upload from the instance (results coming home), GB per hour per 1,000 Cinebench "
-                             "points of the offer, so it scales with the box. 0 = pure compute (default). The SAT "
-                             "cube-tree trial (2026-12-11) measured ~0.12, mostly certificates.")
+                             "points of the offer, so it scales with the box. 0 = pure compute (default). Billed GB on "
+                             "the wire, after rsync -z: the SAT trial's busiest box (2026-12-11) was ~0.045; others "
+                             "0.005-0.012.")
     parser.add_argument("--ingress-gb-per-hour", type=float, default=0.0,
                         help="Projected download into the instance, GB per hour (default 0)")
     parser.add_argument("--disk-gb", type=float, default=8.0,
                         help="Disk you will allocate, GB (default 8, Vast's minimum); billed per GB-month, also while stopped")
+    parser.add_argument("--sat", action="store_true",
+                        help="Rank for our SAT solver: $ per M4-equivalent lane-hour from measured per-thread factors "
+                             "(see --sat-table), instead of $ per Cinebench point")
+    parser.add_argument("--sat-table", default=SAT_TABLE_DEFAULT,
+                        help="sat-factors.tsv (rows from sat_probe.py); built-in trial seed if missing")
+    parser.add_argument("--egress-gb-per-m4eq-hour", type=float, default=0.05,
+                        help="--sat only: billed upload per M4-equivalent lane-hour (default 0.05: the trial's busiest "
+                             "box after leaving split certificates on the box; 0.005-0.075 observed)")
     parser.add_argument("--max-up-cost", type=float,
                         help="Drop offers whose upload price is above this, $/GB (e.g. 0.01)")
     
@@ -1094,7 +1234,14 @@ def main():
               f"{args.disk_gb:g} GB disk")
     
     min_rel = 0.0 if args.show_all else args.min_reliability
-    print_results(instances, top_n=args.top, min_reliability=min_rel, show_bids=args.show_bids)
+    if args.sat:
+        model_f, class_f = load_sat_factors(args.sat_table)
+        table = args.sat_table if os.path.exists(args.sat_table) else "built-in trial seed"
+        scores = {i.id: sat_score(i, model_f, class_f, args.egress_gb_per_m4eq_hour, args.ingress_gb_per_hour,
+                                  args.disk_gb, args.show_bids) for i in instances}
+        print_sat_results(instances, scores, args.top, min_rel, args.show_bids, table)
+    else:
+        print_results(instances, top_n=args.top, min_reliability=min_rel, show_bids=args.show_bids)
 
 
 if __name__ == "__main__":
