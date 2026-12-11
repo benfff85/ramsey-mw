@@ -11,13 +11,20 @@ storage prices, which vary 30x.
 Our SAT solver: rank with --sat --disk-gb 30. It uses measured per-thread speed (sat-factors.tsv, written by the Vast
 kit's sat_probe.py), because Cinebench does not predict this solver.
 
+Every run saves the whole fetched market (raw offers, gzipped JSON) to ~/.cache/vast-manager/snapshots/
+offers-<UTC>.json.gz, about 1.6 MB, so prices and availability can be compared over time. Use --snapshot-dir DIR or
+VAST_SNAPSHOT_DIR to move it, and --no-snapshot to skip it.
+
 Renting, bidding, the safety net and benchmarking: .claude/skills/ramsey-vast-ai/SKILL.md (in the ramsey workspace).
 
 """
 
+import gzip
+import json
 import os
 import requests
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -839,7 +846,27 @@ def infer_socket_count(vast_cores: int, spec_cores: int) -> int:
         return 4
 
 
-def fetch_vast_offers(api_key: Optional[str] = None, limit: int = 5000, verified: bool = True,
+FETCH_LIMIT = 20000   # 2026-12-11: 5,000 truncated the market (5,304 offers listed that evening)
+SNAPSHOT_DIR_DEFAULT = os.environ.get("VAST_SNAPSHOT_DIR") or os.path.expanduser("~/.cache/vast-manager/snapshots")
+
+
+def save_snapshot(offers: list[dict], directory: str, query: dict) -> Optional[str]:
+    """Save every fetched offer, raw, as gzipped JSON with the time and query, so the market can be compared over
+    time. Written to a temp file and renamed, so a snapshot is never half-written. Returns the path, or None."""
+    try:
+        os.makedirs(directory, exist_ok=True)
+        utc = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        path = os.path.join(directory, f"offers-{utc}.json.gz")
+        with gzip.open(path + ".tmp", "wt") as f:
+            json.dump({"utc": utc, "query": query, "count": len(offers), "offers": offers}, f)
+        os.replace(path + ".tmp", path)
+        return path
+    except OSError as e:
+        print(f"Warning: market snapshot not saved ({e})")
+        return None
+
+
+def fetch_vast_offers(api_key: Optional[str] = None, limit: int = FETCH_LIMIT, verified: bool = True,
                       allocated_storage: float = 5.0) -> list[dict]:
     """
     Fetch available offers from Vast.ai using POST with query body.
@@ -1177,6 +1204,10 @@ def main():
                              "box after leaving split certificates on the box; 0.005-0.075 observed)")
     parser.add_argument("--max-up-cost", type=float,
                         help="Drop offers whose upload price is above this, $/GB (e.g. 0.01)")
+    parser.add_argument("--snapshot-dir", default=SNAPSHOT_DIR_DEFAULT,
+                        help="Where each run saves the fetched market as gzipped JSON (default: VAST_SNAPSHOT_DIR, "
+                             "else ~/.cache/vast-manager/snapshots)")
+    parser.add_argument("--no-snapshot", action="store_true", help="Do not save the market snapshot")
     
     args = parser.parse_args()
     
@@ -1186,33 +1217,21 @@ def main():
         print("Warning: No API key provided. Set VAST_API_KEY or use --api-key")
     
     print("Fetching Vast.ai offers...")
-    # Verified default is True, so we pass False if include_unverified is set?
-    # Actually, if we want "unverified included", we might need to change logic.
-    # The API 'verified' filter usually means "verified only". 
-    # If we want ALL, we might need to remove that filter or set verified=False?
-    # Let's assume verified=False means "don't filter by verified" or "show unverified"?
-    # Based on previous code: "verified": {"eq": verified}
-    # If verified is False, it will fetch UNverified only? Or verified=False means filter verified=False?
-    # If we want BOTH, we need to adjust fetch_vast_offers logic or make two calls.
-    # But often passing verified=False to Vast API might mean "is verified = false" (i.e. only garbage).
-    # Wait, the vastai CLI uses filters. 
-    # If we want everything, we should probably remove the "verified" filter from the query dict entirely.
-    # But let's stick to the plan: pass verified=False and see. 
-    # If verified=False fetches ONLY unverified, then we miss the verified ones.
-    # We want "include". 
-    # Let's simple pass verified=(not args.include_unverified) is risky if verified=False means "only unverified".
-    # Let's check `fetch_vast_offers` implementation again.
-    
-    # Correction: I will update `fetch_vast_offers` in the next tool call to handle "include" properly 
-    # if I realize verified=False is exclusive. 
-    # For now, let's update call site.
-    
+    # verified=True keeps verified hosts only; False drops the filter, so every host is included (fetch_vast_offers).
     offers = fetch_vast_offers(api_key, verified=(not args.include_unverified), allocated_storage=args.disk_gb)
     
     if not offers:
         print("No offers found.")
         return
-    
+
+    if len(offers) >= FETCH_LIMIT:
+        print(f"Warning: the API returned the full limit ({FETCH_LIMIT}); the market may be truncated")
+    if not args.no_snapshot:
+        snap = save_snapshot(offers, args.snapshot_dir, {"verified_only": not args.include_unverified,
+                                                         "allocated_storage_gb": args.disk_gb, "limit": FETCH_LIMIT})
+        if snap:
+            print(f"Market snapshot: {snap} ({len(offers)} offers)")
+
     print(f"Found {len(offers)} offers, processing...")
     instances = process_offers(offers, args.egress_gb_per_kcb_hour, args.ingress_gb_per_hour, args.disk_gb)
     
