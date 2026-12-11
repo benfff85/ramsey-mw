@@ -6,6 +6,8 @@ Handles single and dual socket detection automatically.
 
 conda run -n vast-manager python vast-manager.py --rentable-only --cpu-arch amd64 --include-unverified --show-all --show-bids
 (Without --rentable-only it also ranks offers that cannot be rented right now.)
+Data-heavy work (e.g. SAT cube trees pulling certificates home): add --egress-gb-per-kcb-hour 0.12 --disk-gb 30, so
+the ranking counts each host's bandwidth and storage prices, which vary 30x and can be most of the bill.
 
 Renting, bidding, the safety net and benchmarking: .claude/skills/ramsey-vast-ai/SKILL.md (in the ramsey workspace).
 
@@ -763,6 +765,14 @@ class VastInstance:
     cost_per_cinebench_point: Optional[float] = None
     cost_per_cinebench_point_bid: Optional[float] = None  # Cost efficiency at min_bid price
 
+    # Network and storage (2026-12-11). Hosts price both apart from compute, and bandwidth varies 30x between them,
+    # so for data-heavy work they can be most of the bill. Both $/1k CB fields above include hidden_per_hour.
+    dph_base: float = 0.0          # on-demand compute only, $/h
+    inet_up_cost: float = 0.0      # $/GB the instance uploads (its results coming home)
+    inet_down_cost: float = 0.0    # $/GB the instance downloads
+    storage_cost: float = 0.0      # $/GB/month, billed while the instance exists, stopped or not
+    hidden_per_hour: float = 0.0   # projected network + storage, $/h
+
 
 def _normalize_cpu_name(cpu_name: str) -> str:
     """Vast reports names like 'Xeon\u00ae Gold 6138 ' or 'Core\u2122 i9-14900K'; drop the marks and extra spaces."""
@@ -827,7 +837,8 @@ def infer_socket_count(vast_cores: int, spec_cores: int) -> int:
         return 4
 
 
-def fetch_vast_offers(api_key: Optional[str] = None, limit: int = 5000, verified: bool = True) -> list[dict]:
+def fetch_vast_offers(api_key: Optional[str] = None, limit: int = 5000, verified: bool = True,
+                      allocated_storage: float = 5.0) -> list[dict]:
     """
     Fetch available offers from Vast.ai using POST with query body.
     This is the same approach used by the vastai CLI to get all offers.
@@ -847,7 +858,7 @@ def fetch_vast_offers(api_key: Optional[str] = None, limit: int = 5000, verified
         "order": [["dph_total", "asc"]],
         "type": "ask",
         "limit": limit,
-        "allocated_storage": 5.0
+        "allocated_storage": allocated_storage
     }
 
     if verified:
@@ -863,8 +874,12 @@ def fetch_vast_offers(api_key: Optional[str] = None, limit: int = 5000, verified
         return []
 
 
-def process_offers(offers: list[dict]) -> list[VastInstance]:
-    """Process raw offers into VastInstance objects with Cinebench data and socket detection."""
+def process_offers(offers: list[dict], egress_gb_per_kcb_hour: float = 0.0, ingress_gb_per_hour: float = 0.0,
+                   disk_gb: float = 8.0) -> list[VastInstance]:
+    """Process raw offers into VastInstance objects with Cinebench data and socket detection.
+
+    Costs include the projected network and storage: egress_gb_per_kcb_hour GB uploaded per hour per 1,000 CB of the
+    offer (results coming home; scales with the box's size), ingress_gb_per_hour GB downloaded, disk_gb GB stored."""
     instances = []
     
     for offer in offers:
@@ -901,13 +916,23 @@ def process_offers(offers: list[dict]) -> list[VastInstance]:
                 threads = vast_cores_effective if 0 < vast_cores_effective < vast_cores else vast_cores
                 total_score = int(cb_score * threads / (2 * spec_cores))
         
-        # Calculate cost per Cinebench point (lower is better)
+        # Projected network + storage, $/h (2026-12-11). Upload prices run $0.0013-0.04/GB (capped near $0.10), and in
+        # the SAT trial pulling certificates home was ~30% of a box's bill, so the cheapest compute can be a bad deal.
+        up, down = offer.get("inet_up_cost") or 0.0, offer.get("inet_down_cost") or 0.0
+        storage = offer.get("storage_cost") or 0.0
+        net = down * ingress_gb_per_hour + (up * egress_gb_per_kcb_hour * total_score / 1000.0 if total_score else 0.0)
+        stor = storage * disk_gb / 730.0
+        hidden = net + stor
+        base = offer.get("dph_base") or 0.0      # compute only; dph_total also folds in the query's storage
+        on_demand = base + hidden if base > 0 else dph + net
+
+        # Calculate cost per Cinebench point (lower is better), network and storage included
         cost_per_cb = None
         cost_per_cb_bid = None
-        if total_score and dph > 0:
-            cost_per_cb = (dph / total_score) * 1000  # $/1000 CB points/hr
+        if total_score and on_demand > 0:
+            cost_per_cb = (on_demand / total_score) * 1000  # $/1000 CB points/hr
         if total_score and min_bid > 0:
-            cost_per_cb_bid = (min_bid / total_score) * 1000
+            cost_per_cb_bid = ((min_bid + hidden) / total_score) * 1000
         
         instance = VastInstance(
             id=offer.get("id", 0),
@@ -931,7 +956,12 @@ def process_offers(offers: list[dict]) -> list[VastInstance]:
             cinebench_score_single=cb_score,
             cinebench_score_total=total_score,
             cost_per_cinebench_point=cost_per_cb,
-            cost_per_cinebench_point_bid=cost_per_cb_bid
+            cost_per_cinebench_point_bid=cost_per_cb_bid,
+            dph_base=base,
+            inet_up_cost=up,
+            inet_down_cost=down,
+            storage_cost=storage,
+            hidden_per_hour=hidden
         )
         instances.append(instance)
     
@@ -939,59 +969,41 @@ def process_offers(offers: list[dict]) -> list[VastInstance]:
 
 
 def print_results(instances: list[VastInstance], top_n: int = 25, min_reliability: float = 0.9, show_bids: bool = False):
-    """Print the most cost-efficient instances."""
-    
-    scored = [i for i in instances 
-              if i.cost_per_cinebench_point is not None 
-              and i.reliability >= min_reliability]
-    
-    # Sort by bid price if showing bids, otherwise by on-demand price
+    """Print the most cost-efficient instances, ranked by total cost: compute + projected network + storage."""
+    scored = [i for i in instances if i.cost_per_cinebench_point is not None and i.reliability >= min_reliability]
     if show_bids:
-        # Filter to instances with bid pricing and sort by bid efficiency
         scored = [i for i in scored if i.cost_per_cinebench_point_bid is not None]
         scored.sort(key=lambda x: x.cost_per_cinebench_point_bid)
     else:
         scored.sort(key=lambda x: x.cost_per_cinebench_point)
-    
-    print("\n" + "="*160)
+
+    print("\n" + "=" * 165)
     price_type = "INTERRUPTIBLE (BID)" if show_bids else "ON-DEMAND"
-    print(f"VAST.AI CPU COST EFFICIENCY RANKING - {price_type} (by $/Cinebench R23 Multi-Thread Score)")
-    print(f"Showing top {top_n} instances with reliability >= {min_reliability*100:.0f}%")
-    print("="*160)
-    
-    if show_bids:
-        print(f"\n{'Rank':<5} {'ID':<8} {'$/1k CB(bid)':<14} {'Bid$/hr':<9} {'On-Dem$/hr':<11} {'Sockets':<8} {'Total CB':<12} {'CPU':<28} {'Cores':<9} {'RAM':<7} {'Rel%':<5}")
-        print("-"*160)
-        for i, inst in enumerate(scored[:top_n], 1):
-            socket_str = f"{inst.socket_count}x" if inst.socket_count > 1 else "1x"
-            cpu_display = inst.cinebench_match[:27] if inst.cinebench_match else "Unknown"
-            
-            # Format cores as "Alloc/Total" if partial, otherwise just "Total"
-            core_str = str(inst.cpu_cores)
-            if inst.cpu_cores_effective > 0 and inst.cpu_cores_effective < inst.cpu_cores:
-                core_str = f"{int(inst.cpu_cores_effective)}/{inst.cpu_cores}"
-                
-            print(f"{i:<5} {inst.id:<8} ${inst.cost_per_cinebench_point_bid:.5f}    ${inst.min_bid:<8.3f} ${inst.dph_total:<10.3f} {socket_str:<8} {inst.cinebench_score_total:<12,} {cpu_display:<28} {core_str:<9} {inst.ram_gb:<6.0f}GB {inst.reliability*100:<4.0f}%")
-    else:
-        print(f"\n{'Rank':<5} {'ID':<8} {'$/1k CB/hr':<12} {'$/hr':<8} {'Sockets':<8} {'Total CB':<12} {'CPU':<32} {'Cores':<9} {'RAM':<8} {'Rel%':<6}")
-        print("-"*142)
-        for i, inst in enumerate(scored[:top_n], 1):
-            socket_str = f"{inst.socket_count}x" if inst.socket_count > 1 else "1x"
-            cpu_display = inst.cinebench_match[:31] if inst.cinebench_match else "Unknown"
-            
-            # Format cores as "Alloc/Total" if partial, otherwise just "Total"
-            core_str = str(inst.cpu_cores)
-            if inst.cpu_cores_effective > 0 and inst.cpu_cores_effective < inst.cpu_cores:
-                core_str = f"{int(inst.cpu_cores_effective)}/{inst.cpu_cores}"
-                
-            print(f"{i:<5} {inst.id:<8} ${inst.cost_per_cinebench_point:.5f}   ${inst.dph_total:<7.3f} {socket_str:<8} {inst.cinebench_score_total:<12,} {cpu_display:<32} {core_str:<9} {inst.ram_gb:<7.0f}GB {inst.reliability*100:<5.0f}%")
-    
-    # Summary
-    print("\n" + "-"*140)
+    print(f"VAST.AI CPU COST EFFICIENCY RANKING - {price_type} (by total $ per Cinebench R23 multi-thread point)")
+    print(f"Top {top_n} with reliability >= {min_reliability*100:.0f}%. Total$/hr = compute + projected network + storage; "
+          f"Hidden = network + storage as a share of the total; ! = upload >= $0.03/GB (the priciest ~10% of hosts)")
+    print("=" * 165)
+    comp_hdr = "Bid$/hr" if show_bids else "Comp$/hr"
+    print(f"\n{'Rank':<5} {'ID':<9} {'$/1k CB':<9} {'Total$/hr':<10} {comp_hdr:<9} {'Hidden':<7} {'Up$/GB':<9} {'Sockets':<8} "
+          f"{'Total CB':<10} {'CPU':<28} {'Cores':<9} {'RAM':<7} {'Rel%':<5}")
+    print("-" * 165)
+    for i, inst in enumerate(scored[:top_n], 1):
+        cpu_display = inst.cinebench_match[:27] if inst.cinebench_match else "Unknown"
+        core_str = str(inst.cpu_cores)
+        if 0 < inst.cpu_cores_effective < inst.cpu_cores:
+            core_str = f"{int(inst.cpu_cores_effective)}/{inst.cpu_cores}"
+        per_kcb = inst.cost_per_cinebench_point_bid if show_bids else inst.cost_per_cinebench_point
+        total = per_kcb * inst.cinebench_score_total / 1000
+        comp = inst.min_bid if show_bids else (inst.dph_base or inst.dph_total)
+        hidden = inst.hidden_per_hour / total if total > 0 else 0.0
+        flag = "!" if inst.inet_up_cost >= 0.03 else " "
+        print(f"{i:<5} {inst.id:<9} ${per_kcb:<8.5f} ${total:<9.3f} ${comp:<8.3f} {hidden:>5.0%}  ${inst.inet_up_cost:<7.4f}{flag} "
+              f"{str(inst.socket_count) + 'x':<8} {inst.cinebench_score_total:<10,} {cpu_display:<28} {core_str:<9} "
+              f"{inst.ram_gb:>4.0f} GB {inst.reliability*100:>4.0f}%")
+
+    print("\n" + "-" * 165)
     dual_socket = sum(1 for i in scored if i.socket_count >= 2)
     print(f"\nSUMMARY: {len(instances)} offers | {len(scored)} with known CPU | {dual_socket} dual-socket detected")
-    
-    # Unknown CPUs
     unknown = set(i.cpu_name for i in instances if not i.cinebench_score_total and i.cpu_name)
     if unknown:
         print(f"\nUnknown CPUs (top 10):")
@@ -1012,6 +1024,16 @@ def main():
     parser.add_argument("--include-unverified", action="store_true", help="Include unverified hosts (higher risk, potentially lower price)")
     parser.add_argument("--min-cuda", type=float, default=0, help="Minimum CUDA version required (e.g., 12.0)")
     parser.add_argument("--cpu-arch", choices=["amd64", "arm64"], help="Filter by CPU architecture")
+    parser.add_argument("--egress-gb-per-kcb-hour", type=float, default=0.0,
+                        help="Projected upload from the instance (results coming home), GB per hour per 1,000 Cinebench "
+                             "points of the offer, so it scales with the box. 0 = pure compute (default). The SAT "
+                             "cube-tree trial (2026-12-11) measured ~0.12, mostly certificates.")
+    parser.add_argument("--ingress-gb-per-hour", type=float, default=0.0,
+                        help="Projected download into the instance, GB per hour (default 0)")
+    parser.add_argument("--disk-gb", type=float, default=8.0,
+                        help="Disk you will allocate, GB (default 8, Vast's minimum); billed per GB-month, also while stopped")
+    parser.add_argument("--max-up-cost", type=float,
+                        help="Drop offers whose upload price is above this, $/GB (e.g. 0.01)")
     
     args = parser.parse_args()
     
@@ -1042,14 +1064,14 @@ def main():
     # if I realize verified=False is exclusive. 
     # For now, let's update call site.
     
-    offers = fetch_vast_offers(api_key, verified=(not args.include_unverified))
+    offers = fetch_vast_offers(api_key, verified=(not args.include_unverified), allocated_storage=args.disk_gb)
     
     if not offers:
         print("No offers found.")
         return
     
     print(f"Found {len(offers)} offers, processing...")
-    instances = process_offers(offers)
+    instances = process_offers(offers, args.egress_gb_per_kcb_hour, args.ingress_gb_per_hour, args.disk_gb)
     
     # Apply template compatibility filters
     if args.rentable_only:
@@ -1063,6 +1085,13 @@ def main():
     if args.cpu_arch:
         instances = [i for i in instances if i.cpu_arch == args.cpu_arch]
         print(f"  -> {len(instances)} with {args.cpu_arch} architecture")
+
+    if args.max_up_cost is not None:
+        instances = [i for i in instances if i.inet_up_cost <= args.max_up_cost]
+        print(f"  -> {len(instances)} with upload <= ${args.max_up_cost}/GB")
+    if args.egress_gb_per_kcb_hour or args.ingress_gb_per_hour:
+        print(f"  costs include {args.egress_gb_per_kcb_hour} GB/h up per 1k CB, {args.ingress_gb_per_hour} GB/h down, "
+              f"{args.disk_gb:g} GB disk")
     
     min_rel = 0.0 if args.show_all else args.min_reliability
     print_results(instances, top_n=args.top, min_reliability=min_rel, show_bids=args.show_bids)
