@@ -11,9 +11,10 @@ storage prices, which vary 30x.
 Our SAT solver: rank with --sat --disk-gb 30. It uses measured per-thread speed (sat-factors.tsv, written by the Vast
 kit's sat_probe.py), because Cinebench does not predict this solver.
 
-Every run saves the whole fetched market (raw offers, gzipped JSON) to ~/.cache/vast-manager/snapshots/
-offers-<UTC>.json.gz, about 1.6 MB, so prices and availability can be compared over time. Use --snapshot-dir DIR or
-VAST_SNAPSHOT_DIR to move it, and --no-snapshot to skip it.
+Every run saves the whole fetched market (raw offers, gzipped JSON) as offers-<UTC>.json.gz, about 1.6 MB, so
+prices and availability can be compared over time. It goes to VAST_SNAPSHOT_DIR if set; else to the workspace's
+external NVMe scratch dir (/Volumes/crucial-p3-nvme/ramsey-scratch.noindex/vast-market-snapshots) when that drive is
+mounted; else to ~/.cache/vast-manager/snapshots. --snapshot-dir DIR overrides; --no-snapshot skips it.
 
 Renting, bidding, the safety net and benchmarking: .claude/skills/ramsey-vast-ai/SKILL.md (in the ramsey workspace).
 
@@ -847,7 +848,19 @@ def infer_socket_count(vast_cores: int, spec_cores: int) -> int:
 
 
 FETCH_LIMIT = 20000   # 2026-12-11: 5,000 truncated the market (5,304 offers listed that evening)
-SNAPSHOT_DIR_DEFAULT = os.environ.get("VAST_SNAPSHOT_DIR") or os.path.expanduser("~/.cache/vast-manager/snapshots")
+EXTERNAL_SNAPSHOT_DIR = "/Volumes/crucial-p3-nvme/ramsey-scratch.noindex/vast-market-snapshots"   # Ben, 2026-12-11
+
+
+def default_snapshot_dir() -> str:
+    """VAST_SNAPSHOT_DIR, else the external NVMe scratch dir when that drive is mounted, else ~/.cache."""
+    if os.environ.get("VAST_SNAPSHOT_DIR"):
+        return os.environ["VAST_SNAPSHOT_DIR"]
+    if os.path.isdir(os.path.dirname(EXTERNAL_SNAPSHOT_DIR)):
+        return EXTERNAL_SNAPSHOT_DIR
+    return os.path.expanduser("~/.cache/vast-manager/snapshots")
+
+
+SNAPSHOT_DIR_DEFAULT = default_snapshot_dir()
 
 
 def save_snapshot(offers: list[dict], directory: str, query: dict) -> Optional[str]:
@@ -1206,7 +1219,7 @@ def main():
                         help="Drop offers whose upload price is above this, $/GB (e.g. 0.01)")
     parser.add_argument("--snapshot-dir", default=SNAPSHOT_DIR_DEFAULT,
                         help="Where each run saves the fetched market as gzipped JSON (default: VAST_SNAPSHOT_DIR, "
-                             "else ~/.cache/vast-manager/snapshots)")
+                             "else the external NVMe scratch dir when mounted, else ~/.cache/vast-manager/snapshots)")
     parser.add_argument("--no-snapshot", action="store_true", help="Do not save the market snapshot")
     
     args = parser.parse_args()
