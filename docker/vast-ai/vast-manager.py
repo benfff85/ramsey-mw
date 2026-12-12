@@ -782,6 +782,7 @@ class VastInstance:
     inet_down_cost: float = 0.0    # $/GB the instance downloads
     storage_cost: float = 0.0      # $/GB/month, billed while the instance exists, stopped or not
     hidden_per_hour: float = 0.0   # projected network + storage, $/h
+    machine_id: int = 0            # Vast's id for the physical machine; stable across listings (2026-12-12)
 
 
 def _normalize_cpu_name(cpu_name: str) -> str:
@@ -1003,7 +1004,8 @@ def process_offers(offers: list[dict], egress_gb_per_kcb_hour: float = 0.0, ingr
             inet_up_cost=up,
             inet_down_cost=down,
             storage_cost=storage,
-            hidden_per_hour=hidden
+            hidden_per_hour=hidden,
+            machine_id=offer.get("machine_id") or 0
         )
         instances.append(instance)
     
@@ -1089,12 +1091,96 @@ def sat_class(display_name: Optional[str], sockets: int) -> str:
     return ""
 
 
-def load_sat_factors(path: Optional[str]) -> tuple[dict, dict]:
+# Memory population (2026-12-12). Vast publishes RAM but not the memory layout. Sticks come in fixed sizes, so RAM
+# bounds how many channels can be populated. Four whole big hosts measured on 12-11/12 fit one rule: a host runs well
+# up to ~24 concurrent solver lanes per populated channel and collapses past it.
+# - a dual 9654 with 126 GB (~4 channels at 32 GB a stick) peaked at 53 M4-eq at 96 lanes, then 24 at 192 lanes;
+# - a dual 7B12 with 126 GB (~4; memory on few of its 8 NUMA nodes) peaked at 48 at 96 lanes, then 27 at 192;
+# - the same 9654 CPU with 503 GB (~16) held 112 at 192 lanes and 110 at 368 (23 lanes per channel);
+# - a 9995WX with 251 GB (8) ran 192 at 184 lanes (23 per channel).
+# Throughput per channel is NOT constant (7 to 24 M4-eq), so the rule caps lanes, not throughput. The estimate assumes
+# 32 GB sticks; a host built from smaller ones has more channels, so LOW-RAM is a risk to check, not a certainty:
+# node_check.sh reads the real per-node memory seconds after boot, and a measured machine's own row beats any estimate.
+MEM_CHANNELS = [  # (pattern on the CPU table's display name, memory channels per socket); the first match wins
+    (r"EPYC 4\d{3}", 2),
+    (r"EPYC 8[0-9A-Z]{2}4", 6),
+    (r"EPYC 9[0-9A-Z]{2}[45]", 12),
+    (r"EPYC 7[0-9A-Z]{2}[123]", 8),
+    (r"Threadripper PRO", 8),
+    (r"Threadripper", 4),
+    (r"Ryzen", 2),
+    (r"Xeon Phi", 6),
+    (r"Xeon 69[0-9]{2}", 12),            # Xeon 6900P (Granite Rapids-AP)
+    (r"Xeon 6[0-9]{3}", 8),
+    (r"(Platinum|Gold|Silver|Bronze) [0-9][345][0-9]{2}", 8),
+    (r"(Platinum|Gold|Silver|Bronze) [0-9][12][0-9]{2}", 6),
+    (r"Xeon W-3[0-9]{3}|Xeon w[579]-3", 8),
+    (r"Xeon W-2[0-9]{3}|Xeon w[357]-2", 4),
+    (r"E[57]-[0-9]{4}", 4),
+    (r"Core", 2),
+]
+DIMM_GB = 32              # a common server stick; smaller sticks populate more channels, so this estimate is cautious
+LANES_PER_CHANNEL = 24    # the knee: the most lanes per populated channel seen running well (collapse came by 48)
+BIG_HOST_THREADS = 64     # the memory rule applies to whole hosts with at least this many threads
+MACHINE_TABLE_DEFAULT = os.path.join(os.path.dirname(SAT_TABLE_DEFAULT), "machine-scores.tsv")
+
+
+def mem_channels_per_socket(display_name: Optional[str]) -> Optional[int]:
+    """Memory channels per socket for a CPU table display name, or None if the family is unknown."""
+    for pat, ch in MEM_CHANNELS:
+        if display_name and re.search(pat, display_name):
+            return ch
+    return None
+
+
+def mem_knee(display_name: Optional[str], sockets: int, ram_gb: float) -> tuple:
+    """(estimated populated channels, the CPU's channels, knee in lanes) of a whole host; None where unknown."""
+    ch_sock = mem_channels_per_socket(display_name)
+    if not ch_sock:
+        return None, None, None
+    ch_max = ch_sock * max(1, sockets)
+    if not ram_gb or ram_gb <= 0:
+        return None, ch_max, None
+    est = min(ch_max, max(1, round(ram_gb / DIMM_GB)))
+    return est, ch_max, LANES_PER_CHANNEL * est
+
+
+def load_machine_scores(path: Optional[str]) -> dict:
+    """machine_id -> {best_lanes, best_m4eq, starved, curve, measured} from machine-scores.tsv.
+
+    The table lives in the Vast kit next to sat-factors.tsv, a permanent file. Vast's machine_id is stable, so a
+    machine measured once is known exactly every time it is listed again."""
+    out = {}
+    if path and os.path.exists(path):
+        col = None
+        for line in open(path):
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if col is None:
+                col = {name: k for k, name in enumerate(f)}
+                continue
+            try:
+                ram = f[col["ram_gb"]] if "ram_gb" in col else "-"
+                out[int(f[col["machine_id"]])] = {
+                    "best_lanes": int(f[col["best_lanes"]]), "best_m4eq": float(f[col["best_m4eq"]]),
+                    "starved": f[col["starved"]], "curve": f[col["curve"]], "measured": f[col["measured_utc"]],
+                    "ram_gb": float(ram) if ram.replace(".", "", 1).isdigit() else None}
+            except (KeyError, IndexError, ValueError):
+                continue
+    return out
+
+
+def load_sat_factors(path: Optional[str]) -> tuple[dict, dict, set]:
     """Per-thread factors by CPU model and by class: the lower median of the measurements (a conservative pick).
 
     Columns are found by the header's names. A row with bad solves (a zero, a timeout or no result on a closed
     reference cube) is skipped: it measured a broken build or box, not a CPU. So is a row in mode "slice": unpinned
-    lanes on part of a host can spread over idle cores, so they read faster per thread than a loaded whole host."""
+    lanes on part of a host can spread over idle cores, so they read faster per thread than a loaded whole host.
+    So is a whole big-host row (>= 64 threads) run past its memory knee (ram_gb column, 12-12): it measured the
+    memory system, not the CPU. A dual 9654 with 126 GB read 0.057 per thread at all lanes, the same CPU with 503 GB
+    0.298, and averaging them would misprice every 9654. Such machines keep their own rows in machine-scores.tsv.
+    Returns (factor by model, factor by class, models seen only past a knee: shown as "starved-only")."""
     rows = []
     if path and os.path.exists(path):
         col = None
@@ -1108,27 +1194,47 @@ def load_sat_factors(path: Optional[str]) -> tuple[dict, dict]:
                     continue
                 if "mode" in col and len(f) > col["mode"] and f[col["mode"]] == "slice":
                     continue
-                rows.append((f[col["cpu_name"]], int(f[col["sockets"]]), float(f[col["per_thread"]])))
+                get = lambda k: f[col[k]] if k in col and len(f) > col[k] else "-"
+                rows.append((f[col["cpu_name"]], int(f[col["sockets"]]), float(f[col["per_thread"]]),
+                             int(get("nproc")) if get("nproc").isdigit() else 0,
+                             int(get("lanes")) if get("lanes").isdigit() else 0, get("mode"), get("ram_gb")))
             except (KeyError, IndexError, ValueError):
                 continue
     else:
-        rows = list(SAT_SEED)
-    by_model, by_class = {}, {}
-    for name, sockets, per_thread in rows:
+        rows = [(n, so, pt, 0, 0, "", "-") for n, so, pt in SAT_SEED]
+    by_model, by_class, starved_only = {}, {}, set()
+    for name, sockets, per_thread, nproc, lanes, mode, ram in rows:
         disp = lookup_cinebench_score(name)[0]
         if not disp:
             continue                      # e.g. the Apple M4 reference row
+        if mode == "whole" and nproc >= BIG_HOST_THREADS and ram.replace(".", "", 1).isdigit():
+            knee = mem_knee(disp, sockets, float(ram))[2]
+            if knee and lanes > knee:
+                starved_only.add(disp)    # past the memory knee: a memory measurement, not a CPU one
+                continue
         by_model.setdefault(disp, []).append(per_thread)
         c = sat_class(disp, sockets)
         if c:
             by_class.setdefault(c, []).append(per_thread)
     low_median = lambda xs: sorted(xs)[(len(xs) - 1) // 2]
-    return ({k: low_median(v) for k, v in by_model.items()}, {k: low_median(v) for k, v in by_class.items()})
+    return ({k: low_median(v) for k, v in by_model.items()}, {k: low_median(v) for k, v in by_class.items()},
+            starved_only - set(by_model))
 
 
 def sat_score(inst: VastInstance, model_f: dict, class_f: dict, egress_gb_per_m4eq_hour: float,
-              ingress_gb_per_hour: float, disk_gb: float, show_bids: bool) -> Optional[dict]:
-    """Projected SAT throughput (in M4 lanes) and total cost of one offer; None without a known CPU or price."""
+              ingress_gb_per_hour: float, disk_gb: float, show_bids: bool, machines: Optional[dict] = None,
+              starved_only: Optional[set] = None) -> Optional[dict]:
+    """Projected SAT throughput (in M4 lanes) and total cost of one offer; None without a known CPU or price.
+
+    Precedence: this exact machine's measured best (machine-scores.tsv: whole offers whose RAM still matches), else
+    its CPU model's factor, else its class's. Factors are per thread with every thread busy, so a host does
+    lanes x factor. A whole host with >= 64 threads also gets the memory rule:
+    - knee = 24 lanes per estimated channel (RAM / 32 GB, at most the CPU's channels);
+    - knee >= lanes: run every lane (measured on a fed dual 9654 and a 9995WX);
+    - else run min(physical cores, knee). Below the core count each lane has a core to itself, and SMT adds ~0 on a
+      loaded host, so it does the work of tpc threads: m4eq = factor x min(lanes, tpc x min(run, cores)). That
+      reproduces a starved dual 9654 at 57 M4-eq (measured 53).
+    - LOW-RAM = the knee is below the physical core count, so the host cannot run one lane per core."""
     disp = inst.cinebench_match
     comp = inst.min_bid if show_bids else (inst.dph_base or inst.dph_total)
     if not disp or not comp or comp <= 0:
@@ -1136,19 +1242,42 @@ def sat_score(inst: VastInstance, model_f: dict, class_f: dict, egress_gb_per_m4
     threads = inst.cpu_cores_effective if 0 < inst.cpu_cores_effective < inst.cpu_cores else inst.cpu_cores
     lanes = max(1, int(threads * LANES_PER_THREAD))
     cls = sat_class(disp, inst.socket_count)
-    if disp in model_f:
-        factor, source = model_f[disp], "model"
-    elif cls in class_f:
-        factor, source = class_f[cls], "class"
+    whole = inst.cpu_cores_effective <= 0 or inst.cpu_cores_effective >= inst.cpu_cores
+    est_ch, ch_max, knee = mem_knee(disp, inst.socket_count, inst.ram_gb) if whole else (None, None, None)
+    big = whole and threads >= BIG_HOST_THREADS
+    # Threads per core: 4 on Xeon Phi, else 2 if the threads outnumber the spec's cores by 1.5x (SMT on). The core
+    # count is then derived from the threads, which survives table hacks (the Phi entries list 128 "cores" to keep
+    # socket inference at 1) and near-miss matches (a 26-core 6230R matching the 20-core 6230).
+    spec_phys = (inst.cpu_spec_cores or 0) * max(1, inst.socket_count)
+    tpc = 4 if "Xeon Phi" in disp else (2 if not spec_phys or threads >= 1.5 * spec_phys else 1)
+    phys = max(1, int(threads) // tpc)
+    run_lanes, low_ram = lanes, False
+    if big and knee and knee < lanes:
+        run_lanes = max(1, min(phys, knee))
+        low_ram = knee < phys
+    mc = (machines or {}).get(inst.machine_id) if (whole and inst.machine_id) else None
+    if mc and mc.get("ram_gb") and abs(inst.ram_gb - mc["ram_gb"]) > 0.1 * mc["ram_gb"]:
+        mc = None                         # its RAM changed since the measurement: the machine was rebuilt
+    if mc:
+        m4eq, run_lanes, source = mc["best_m4eq"], mc["best_lanes"], "machine"
+        factor = m4eq / max(1, run_lanes)
+        mem = "STARVED" if mc["starved"] == "yes" else "ok"
     else:
-        factor, source = None, "unmeasured"
-    m4eq = lanes * factor if factor else None
+        if disp in model_f:
+            factor, source = model_f[disp], "model"
+        elif cls in class_f:
+            factor, source = class_f[cls], "class"
+        else:
+            factor, source = None, ("starved-only" if disp in (starved_only or ()) else "unmeasured")
+        m4eq = factor * min(lanes, tpc * min(run_lanes, phys)) if factor else None
+        mem = "LOW-RAM" if low_ram else ("ok" if big and knee else "-")
     stor = inst.storage_cost * disk_gb / 730.0
     net = inst.inet_down_cost * ingress_gb_per_hour + (inst.inet_up_cost * egress_gb_per_m4eq_hour * m4eq if m4eq else 0.0)
     total = comp + stor + net
     return {"lanes": lanes, "factor": factor, "source": source, "cls": cls or "?", "m4eq": m4eq, "total": total,
             "comp": comp, "hidden": (stor + net) / total, "per_m4eq": total / m4eq if m4eq else None,
-            "per_lane": total / lanes}
+            "per_lane": total / run_lanes, "run_lanes": run_lanes, "est_ch": est_ch, "ch_max": ch_max,
+            "mem": mem, "gb_per_thread": inst.ram_gb / threads if threads else 0.0}
 
 
 def print_sat_results(instances: list[VastInstance], scores: dict, top_n: int, min_reliability: float,
@@ -1158,28 +1287,38 @@ def print_sat_results(instances: list[VastInstance], scores: dict, top_n: int, m
     measured = sorted((i for i in ok if scores[i.id]["m4eq"]), key=lambda i: scores[i.id]["per_m4eq"])
     unmeasured = sorted((i for i in ok if not scores[i.id]["m4eq"]), key=lambda i: scores[i.id]["per_lane"])
     kind = "INTERRUPTIBLE (BID)" if show_bids else "ON-DEMAND"
-    print("\n" + "=" * 165)
+    print("\n" + "=" * 190)
     print(f"SAT RANKING - {kind}: $ per M4-equivalent lane-hour = total $/hr / (lanes x measured per-thread factor)")
-    print(f"factors: {table}; 'model' = this CPU measured, 'class' = its generation/memory class measured; "
-          f"total includes projected network + storage")
-    print("=" * 165)
+    print(f"factors: {table}; 'machine' = this exact machine measured (machine-scores.tsv), 'model' = this CPU, "
+          f"'class' = its generation/memory class; total includes projected network + storage")
+    print("Run = lanes to start. Whole hosts >= 64 threads: Ch = memory channels likely populated (RAM / 32 GB) / the "
+          "CPU's; knee = 24 lanes per channel; LOW-RAM = the knee is below the core count (check with node_check.sh "
+          "after boot); STARVED/ok on a 'machine' row = measured")
+    print("=" * 190)
     comp_hdr = "Bid$/hr" if show_bids else "Comp$/hr"
-    hdr = (f"{'Rank':<5} {'ID':<9} {'$/M4eq-h':<9} {'Total$/hr':<10} {comp_hdr:<9} {'M4-eq':<7} {'Factor':<13} "
-           f"{'Lanes':<6} {'Hidden':<7} {'Up$/GB':<9} {'CPU':<28} {'Class':<15} {'Rel%':<5}")
+    hdr = (f"{'Rank':<5} {'ID':<9} {'$/M4eq-h':<9} {'Total$/hr':<10} {comp_hdr:<9} {'M4-eq':<7} {'Factor':<15} "
+           f"{'Run':<5} {'GB/thr':<7} {'Ch':<7} {'Mem':<8} {'Hidden':<7} {'Up$/GB':<9} {'CPU':<28} {'Class':<15} {'Rel%':<5}")
     print("\n" + hdr)
-    print("-" * 165)
+    print("-" * 190)
     for k, inst in enumerate(measured[:top_n], 1):
         sc = scores[inst.id]
         flag = "!" if inst.inet_up_cost >= 0.03 else " "
+        ch = f"{sc['est_ch']}/{sc['ch_max']}" if sc["est_ch"] else "-"
+        mem = sc["mem"]
         print(f"{k:<5} {inst.id:<9} ${sc['per_m4eq']:<8.5f} ${sc['total']:<9.3f} ${sc['comp']:<8.3f} {sc['m4eq']:<7.1f} "
-              f"{sc['factor']:.3f} {sc['source']:<7} {sc['lanes']:<6} {sc['hidden']:>5.0%}  ${inst.inet_up_cost:<7.4f}{flag} "
+              f"{sc['factor']:.3f} {sc['source']:<9} {sc['run_lanes']:<5} {sc['gb_per_thread']:<7.2f} {ch:<7} {mem:<8} "
+              f"{sc['hidden']:>5.0%}  ${inst.inet_up_cost:<7.4f}{flag} "
               f"{(inst.cinebench_match or '?')[:27]:<28} {sc['cls']:<15} {inst.reliability*100:>4.0f}%")
     if unmeasured:
-        print(f"\nUNMEASURED classes: probe before committing (sat_probe.py, ~3 min). Cheapest per lane:")
-        print(f"{'ID':<9} {'$/lane-h':<9} {'Total$/hr':<10} {'Lanes':<6} {'CPU':<28} {'Class':<15} {'Rel%':<5}")
+        print(f"\nUNMEASURED classes: probe before committing (sat_probe.py, ~3 min). Cheapest per lane. "
+              f"starved-only = this CPU was measured only past a host's memory knee:")
+        print(f"{'ID':<9} {'$/lane-h':<9} {'Total$/hr':<10} {'Run':<5} {'GB/thr':<7} {'Ch':<7} {'Mem':<8} "
+              f"{'Seen':<13} {'CPU':<28} {'Class':<15} {'Rel%':<5}")
         for inst in unmeasured[:10]:
             sc = scores[inst.id]
-            print(f"{inst.id:<9} ${sc['per_lane']:<8.5f} ${sc['total']:<9.3f} {sc['lanes']:<6} "
+            ch = f"{sc['est_ch']}/{sc['ch_max']}" if sc["est_ch"] else "-"
+            print(f"{inst.id:<9} ${sc['per_lane']:<8.5f} ${sc['total']:<9.3f} {sc['run_lanes']:<5} "
+                  f"{sc['gb_per_thread']:<7.2f} {ch:<7} {sc['mem']:<8} {sc['source']:<13} "
                   f"{(inst.cinebench_match or '?')[:27]:<28} {sc['cls']:<15} {inst.reliability*100:>4.0f}%")
     print(f"\nSUMMARY: {len(instances)} offers | {len(measured)} with a measured model or class | "
           f"{len(unmeasured)} unmeasured")
@@ -1209,9 +1348,13 @@ def main():
                         help="Disk you will allocate, GB (default 8, Vast's minimum); billed per GB-month, also while stopped")
     parser.add_argument("--sat", action="store_true",
                         help="Rank for our SAT solver: $ per M4-equivalent lane-hour from measured per-thread factors "
-                             "(see --sat-table), instead of $ per Cinebench point")
+                             "(see --sat-table), instead of $ per Cinebench point. Whole hosts of 64+ threads are held "
+                             "to a memory knee (24 lanes per channel likely populated, from RAM); a machine measured "
+                             "before (--machine-table) uses its own numbers")
     parser.add_argument("--sat-table", default=SAT_TABLE_DEFAULT,
                         help="sat-factors.tsv (rows from sat_probe.py); built-in trial seed if missing")
+    parser.add_argument("--machine-table", default=MACHINE_TABLE_DEFAULT,
+                        help="--sat only: machine-scores.tsv, measured curves of exact machines by Vast machine_id")
     parser.add_argument("--egress-gb-per-m4eq-hour", type=float, default=0.05,
                         help="--sat only: billed upload per M4-equivalent lane-hour (default 0.05: the trial's busiest "
                              "box after leaving split certificates on the box; 0.005-0.075 observed)")
@@ -1270,10 +1413,11 @@ def main():
     
     min_rel = 0.0 if args.show_all else args.min_reliability
     if args.sat:
-        model_f, class_f = load_sat_factors(args.sat_table)
+        model_f, class_f, starved_only = load_sat_factors(args.sat_table)
+        machines = load_machine_scores(args.machine_table)
         table = args.sat_table if os.path.exists(args.sat_table) else "built-in trial seed"
         scores = {i.id: sat_score(i, model_f, class_f, args.egress_gb_per_m4eq_hour, args.ingress_gb_per_hour,
-                                  args.disk_gb, args.show_bids) for i in instances}
+                                  args.disk_gb, args.show_bids, machines, starved_only) for i in instances}
         print_sat_results(instances, scores, args.top, min_rel, args.show_bids, table)
     else:
         print_results(instances, top_n=args.top, min_reliability=min_rel, show_bids=args.show_bids)
