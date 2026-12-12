@@ -1177,11 +1177,15 @@ def load_sat_factors(path: Optional[str]) -> tuple[dict, dict, set]:
     Columns are found by the header's names. A row with bad solves (a zero, a timeout or no result on a closed
     reference cube) is skipped: it measured a broken build or box, not a CPU. So is a row in mode "slice": unpinned
     lanes on part of a host can spread over idle cores, so they read faster per thread than a loaded whole host.
-    So is a whole big-host row (>= 64 threads) run past its memory knee (ram_gb column, 12-12): it measured the
-    memory system, not the CPU. A dual 9654 with 126 GB read 0.057 per thread at all lanes, the same CPU with 503 GB
-    0.298, and averaging them would misprice every 9654. Such machines keep their own rows in machine-scores.tsv.
+    So is a whole big-host row (>= 64 threads) that measured the memory system rather than the CPU (12-12): a dual
+    9654 with 126 GB read 0.057 per thread at all lanes, the same CPU with 503 GB 0.298, and averaging them would
+    misprice every 9654. Evidence first: if the row is part of a lane sweep (rows whose labels differ only by a -L<n> /
+    -all suffix), it is left out only if it fell below 70% of the sweep's best (a collapse). A lone row falls back to
+    the RAM-estimated knee (ram_gb column). The estimate alone misjudged a 9K84 with 251 GB: knee 192 by RAM / 32 GB,
+    but it ran 368 lanes at 86% of its best, so its sticks were likely 16 GB. Starved machines keep their own rows in
+    machine-scores.tsv.
     Returns (factor by model, factor by class, models seen only past a knee: shown as "starved-only")."""
-    rows = []
+    rows, sweep_rows = [], []
     if path and os.path.exists(path):
         col = None
         for line in open(path):
@@ -1192,25 +1196,41 @@ def load_sat_factors(path: Optional[str]) -> tuple[dict, dict, set]:
             try:
                 if "bad" in col and len(f) > col["bad"] and f[col["bad"]] not in ("0", "-"):
                     continue
+                if "label" in col and "m4eq" in col and len(f) > max(col["label"], col["m4eq"]):
+                    sweep_rows.append((f[col["label"]], f[col["m4eq"]]))   # a sweep's evidence includes its slice rows
                 if "mode" in col and len(f) > col["mode"] and f[col["mode"]] == "slice":
                     continue
                 get = lambda k: f[col[k]] if k in col and len(f) > col[k] else "-"
                 rows.append((f[col["cpu_name"]], int(f[col["sockets"]]), float(f[col["per_thread"]]),
                              int(get("nproc")) if get("nproc").isdigit() else 0,
-                             int(get("lanes")) if get("lanes").isdigit() else 0, get("mode"), get("ram_gb")))
+                             int(get("lanes")) if get("lanes").isdigit() else 0, get("mode"), get("ram_gb"),
+                             get("label"), get("m4eq")))
             except (KeyError, IndexError, ValueError):
                 continue
     else:
-        rows = [(n, so, pt, 0, 0, "", "-") for n, so, pt in SAT_SEED]
+        rows = [(n, so, pt, 0, 0, "", "-", "", "-") for n, so, pt in SAT_SEED]
+    sweep = lambda label: re.sub(r"-(L\d+|all)$", "", label.split(" ")[0]) if label else ""
+    num = lambda x: float(x) if x.replace(".", "", 1).isdigit() else None
+    sweep_best, sweep_n = {}, {}
+    for label, m4eq in sweep_rows:
+        k, m = sweep(label), num(m4eq)
+        if k and m is not None:
+            sweep_best[k] = max(sweep_best.get(k, 0.0), m)
+            sweep_n[k] = sweep_n.get(k, 0) + 1
     by_model, by_class, starved_only = {}, {}, set()
-    for name, sockets, per_thread, nproc, lanes, mode, ram in rows:
+    for name, sockets, per_thread, nproc, lanes, mode, ram, label, m4eq in rows:
         disp = lookup_cinebench_score(name)[0]
         if not disp:
             continue                      # e.g. the Apple M4 reference row
-        if mode == "whole" and nproc >= BIG_HOST_THREADS and ram.replace(".", "", 1).isdigit():
-            knee = mem_knee(disp, sockets, float(ram))[2]
-            if knee and lanes > knee:
-                starved_only.add(disp)    # past the memory knee: a memory measurement, not a CPU one
+        if mode == "whole" and nproc >= BIG_HOST_THREADS:
+            k, m = sweep(label), num(m4eq)
+            if sweep_n.get(k, 0) >= 2 and m is not None:
+                collapsed = m < 0.7 * sweep_best[k]           # the sweep itself shows it
+            else:
+                knee = mem_knee(disp, sockets, float(ram))[2] if num(ram) else None
+                collapsed = bool(knee and lanes > knee)       # no sweep: the RAM estimate decides
+            if collapsed:
+                starved_only.add(disp)    # a memory measurement, not a CPU one
                 continue
         by_model.setdefault(disp, []).append(per_thread)
         c = sat_class(disp, sockets)
